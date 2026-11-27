@@ -1,0 +1,75 @@
+--- a/crates/owly-radio/src/mediatek.rs
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -276,8 +276,31 @@
+     }
+ }
+ 
+-/// Waits for the station to have a channel AWDL can share, then starts
+-/// the node on it. Blocking.
++// gen4m omits WIPHY_FREQ from GET_INTERFACE; iw link reads associated BSS data.
++fn station_frequency(ops: &impl Ops, station: &str) -> Option<u32> {
++    ops.link_freq(station).or_else(|| {
++        let output = std::process::Command::new("iw")
++            .args(["dev", station, "link"]).output().ok()?;
++        if !output.status.success() { return None; }
++        connected_frequency(std::str::from_utf8(&output.stdout).ok()?)
++    })
++}
++
++fn connected_frequency(link: &str) -> Option<u32> {
++    if !link.lines().any(|l| l.trim().starts_with("Connected to ")) {
++        return None;
++    }
++    let value = link.lines().find_map(|l| l.trim().strip_prefix("freq: "))?.trim();
++    let mhz = match value.split_once('.') {
++        Some((whole, fractional)) if !fractional.is_empty()
++            && fractional.bytes().all(|b| b == b'0') => whole,
++        Some(_) => return None,
++        None => value,
++    };
++    mhz.parse().ok()
++}
++
++/// Fixed presence requires the station on 149; never infer it from the SSID.
+ fn fixed_radio(freq: u32) -> Result<RadioConstraints, Error> {
+     if freq != 5745 {
+         return Err(Error::not_now(
+@@ -295,7 +318,7 @@
+     let ops = System;
+     let mut freq = None;
+     for _ in 0..15 {
+-        freq = ops.link_freq(station);
++        freq = station_frequency(&ops, station);
+         if freq.is_some() {
+             break;
+         }
+@@ -374,7 +397,7 @@
+             format!("{ICS_DEVICE} is missing: the firmware's sniffer isn't there."),
+         ));
+     }
+-    match ops.link_freq(station) {
++    match station_frequency(&ops, station) {
+         Some(freq) => match fixed_radio(freq) {
+             Ok(radio) => caps.channel = Some(radio.channel.0),
+             Err(error) => caps.missing.push(missing("radio", error.to_string())),
+@@ -392,6 +415,20 @@
+     use super::*;
+ 
+     #[test]
++    fn connected_bss_frequency_accepts_device_iw_format() {
++        for value in ["5745", "5745.0", "5745.00"] {
++            let link = format!("Connected to 00:11:22:33:44:55 (on wlan0)\n\tfreq: {value}\n");
++            assert_eq!(connected_frequency(&link), Some(5745));
++        }
++        for link in ["Not connected.\n", "freq: 5745.0\n",
++            "Connected to peer\n", "Connected to peer\nfreq: 5745.5\n",
++            "Connected to peer\nfreq: bad\n"] {
++            assert_eq!(connected_frequency(link), None);
++        }
++        assert_eq!(connected_frequency("Connected to peer\nfreq: 5220\n"), Some(5220));
++    }
++
++    #[test]
+     fn fixed_mode_refuses_other_channels() {
+         let radio = fixed_radio(5745).unwrap();
+         assert_eq!(radio.channel, Channel(149));

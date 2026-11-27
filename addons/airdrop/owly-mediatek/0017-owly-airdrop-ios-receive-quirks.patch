@@ -1,0 +1,1663 @@
+diff -ruN a/crates/owly-airdrop/src/driver/receiver.rs b/crates/owly-airdrop/src/driver/receiver.rs
+--- a/crates/owly-airdrop/src/driver/receiver.rs	2026-11-12 16:11:33.777846855 +0200
++++ b/crates/owly-airdrop/src/driver/receiver.rs	2026-11-12 16:11:33.779573096 +0200
+@@ -20,7 +20,7 @@
+ 
+ use super::staging::Staging;
+ use super::tls::{self, Identity};
+-use crate::proto::messages::{AskRequest, DiscoverRequest, Offer};
++use crate::proto::messages::{AskFile, AskRequest, DiscoverRequest, Offer};
+ use crate::proto::receiver::{Answer, Config, Connection, Event};
+ 
+ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+@@ -30,6 +30,11 @@
+ /// 1 KiB/s, or it's ended: a trickle would otherwise hold it open for good.
+ const MIN_UPLOAD_BYTES: u64 = 32 << 10;
+ const RATE_WINDOW: Duration = Duration::from_secs(30);
++/// How long after a completed upload an `/Ask` for the same files from the
++/// same sender counts as a re-send of it.
++const RESEND_WINDOW: Duration = Duration::from_secs(60);
++/// The most completed uploads remembered for spotting re-sends.
++const MAX_RECENT: usize = 16;
+ /// The least time between two [`ReceiverEvent::Progress`] of one upload.
+ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+ 
+@@ -149,6 +154,78 @@
+     ids: Arc<AtomicU64>,
+     slots: Arc<Mutex<Slots>>,
+     seen: Arc<Mutex<SeenPeers>>,
++    recent: Arc<Mutex<RecentUploads>>,
++}
++
++/// The uploads completed lately, so a sender that sends one again shows in
++/// the log, and can be answered without a second copy
++/// ([`RxQuirks::dedupe_resend`](crate::proto::receiver::RxQuirks)). Bounded:
++/// the oldest is forgotten.
++#[derive(Default)]
++struct RecentUploads(Vec<Recent>);
++
++struct Recent {
++    peer: Ipv6Addr,
++    sender_id: String,
++    files: Vec<AskFile>,
++    at: Instant,
++}
++
++/// How an `/Ask` relates to an upload completed within [`RESEND_WINDOW`].
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Resend {
++    /// Same address and `SenderID`, and a file of the same name.
++    SameName(Duration),
++    /// Same address and `SenderID`, and the very same file list.
++    Identical(Duration),
++}
++
++impl RecentUploads {
++    fn completed(&mut self, peer: Ipv6Addr, sender_id: &str, files: &[AskFile], now: Instant) {
++        self.0
++            .retain(|r| now.duration_since(r.at) < RESEND_WINDOW && !(r.peer == peer && r.files == files));
++        if self.0.len() >= MAX_RECENT {
++            self.0.remove(0);
++        }
++        self.0.push(Recent {
++            peer,
++            sender_id: sender_id.into(),
++            files: files.to_vec(),
++            at: now,
++        });
++    }
++
++    /// Whether this `/Ask` repeats a completed upload, preferring an
++    /// identical one.
++    fn resend(&self, peer: Ipv6Addr, sender_id: &str, files: &[AskFile], now: Instant) -> Option<Resend> {
++        let mut found = None;
++        for r in &self.0 {
++            let age = now.duration_since(r.at);
++            if age >= RESEND_WINDOW || r.peer != peer || r.sender_id != sender_id {
++                continue;
++            }
++            if r.files == files {
++                return Some(Resend::Identical(age));
++            }
++            if r.files.iter().any(|f| files.iter().any(|g| g.name == f.name)) {
++                found = Some(Resend::SameName(age));
++            }
++        }
++        found
++    }
++}
++
++/// The offered files' names for the log, escaped and cut short (SEC-4).
++fn describe_names(files: &[AskFile]) -> String {
++    let names: Vec<String> = files
++        .iter()
++        .take(4)
++        .map(|f| format!("{:?}", f.name.chars().take(64).collect::<String>()))
++        .collect();
++    match files.len() {
++        n if n > 4 => format!("{} and {} more", names.join(", "), n - 4),
++        _ => names.join(", "),
++    }
+ }
+ 
+ /// Addresses that have connected, so the first contact from each is logged
+@@ -268,6 +345,7 @@
+                 ids: Arc::new(AtomicU64::new(1)),
+                 slots: Arc::default(),
+                 seen: Arc::default(),
++                recent: Arc::default(),
+             },
+             rx,
+         ))
+@@ -317,6 +395,7 @@
+                 config: self.config.clone(),
+                 events: self.events.clone(),
+                 ids: self.ids.clone(),
++                recent: self.recent.clone(),
+                 peer,
+             };
+             let handle = tokio::spawn(async move {
+@@ -332,6 +411,21 @@
+     }
+ }
+ 
++/// After this side's close is out: reads and discards until the peer closes
++/// or resets, or `wait` passes, so the socket isn't dropped under a peer that
++/// is still writing. Returns whether the peer closed, and the bytes read.
++async fn await_peer_close<S: AsyncReadExt + Unpin>(stream: &mut S, buf: &mut [u8], wait: Duration) -> (bool, u64) {
++    let until = Instant::now() + wait;
++    let mut read = 0;
++    loop {
++        match tokio::time::timeout_at(until, stream.read(buf)).await {
++            Ok(Ok(n)) if n > 0 => read += n as u64,
++            Ok(_) => return (true, read),
++            Err(_) => return (false, read),
++        }
++    }
++}
++
+ /// The request or status line, for the debug log. The peer's bytes, so
+ /// escaped (SEC-4).
+ fn first_line(bytes: &[u8]) -> String {
+@@ -392,6 +486,7 @@
+     config: Arc<Config>,
+     events: mpsc::Sender<ReceiverEvent>,
+     ids: Arc<AtomicU64>,
++    recent: Arc<Mutex<RecentUploads>>,
+     peer: SocketAddrV6,
+ }
+ 
+@@ -431,6 +526,17 @@
+         // Upload bytes in the current rate window, and when it ends.
+         let mut window = (0u64, Instant::now() + RATE_WINDOW);
+         let mut gate = ProgressGate::new(Instant::now());
++        let quirks = &self.config.rx_quirks;
++        // The files of this connection's `/Ask`, and who offered them.
++        let mut offered: Option<(String, Vec<AskFile>)> = None;
++        // The `/Ask` repeats a completed upload and its upload is discarded
++        // (`dedupe_resend`).
++        let mut discard = false;
++        // When the `/Ask` was accepted, and when the upload was answered.
++        let mut accepted_at: Option<Instant> = None;
++        let mut responded_at: Option<Instant> = None;
++        let mut bytes_after_response = 0u64;
++        let mut legacy_ask = false;
+         loop {
+             while let Some(event) = conn.poll() {
+                 match event {
+@@ -438,6 +544,15 @@
+                         if bytes.starts_with(b"HTTP/") {
+                             tracing::debug!(peer = %self.peer, "-> {}", first_line(&bytes));
+                             held.update(|s| s.progress = Instant::now());
++                            if conn.upload_progress().is_some() && !bytes.starts_with(b"HTTP/1.1 100") {
++                                responded_at = Some(Instant::now());
++                                tracing::info!(
++                                    peer = %self.peer,
++                                    since_accept_ms = accepted_at.map(|t| t.elapsed().as_millis() as u64),
++                                    "/Upload answered: {}",
++                                    first_line(&bytes)
++                                );
++                            }
+                         }
+                         // Flushed: tokio-rustls may hold a record back
+                         // when the socket is busy, and the peer would wait
+@@ -473,8 +588,42 @@
+                                  receiver without SUPPORTS_URL (MDNS-5)"
+                             );
+                         }
+-                        id = self.ids.fetch_add(1, Ordering::Relaxed);
+                         held.update(|s| s.busy = true);
++                        legacy_ask = ask.transfer_id.is_none();
++                        if let Offer::Files(files) = &ask.offer {
++                            let resend = self.recent.lock().unwrap().resend(
++                                *self.peer.ip(),
++                                &ask.sender_id,
++                                files,
++                                Instant::now(),
++                            );
++                            if let Some(resend) = resend {
++                                let (identical, age) = match resend {
++                                    Resend::Identical(age) => (true, age),
++                                    Resend::SameName(age) => (false, age),
++                                };
++                                discard = identical && quirks.dedupe_resend;
++                                tracing::info!(
++                                    peer = %self.peer,
++                                    legacy = ask.transfer_id.is_none(),
++                                    identical,
++                                    discarding = discard,
++                                    "repeated /Ask for {} {:.1} s after a completed upload from this \
++                                     sender: it is sending again",
++                                    describe_names(files),
++                                    age.as_secs_f32()
++                                );
++                            }
++                            offered = Some((ask.sender_id.clone(), files.clone()));
++                        }
++                        if discard {
++                            // The user accepted these files from this sender
++                            // a moment ago: no second prompt.
++                            accepted_at = Some(Instant::now());
++                            conn.accept();
++                            continue;
++                        }
++                        id = self.ids.fetch_add(1, Ordering::Relaxed);
+                         let (reply, rx) = oneshot::channel();
+                         answer = Some(rx);
+                         let request = Request {
+@@ -500,38 +649,85 @@
+                             staging = Some(s);
+                             window = (0, Instant::now() + RATE_WINDOW);
+                             gate = ProgressGate::new(Instant::now());
++                            tracing::debug!(
++                                peer = %self.peer,
++                                since_accept_ms = accepted_at.map(|t| t.elapsed().as_millis() as u64),
++                                "/Upload head: {}",
++                                conn.upload_head().unwrap_or_default()
++                            );
+                         }
+-                        Err(e) => return self.fail(&mut tls, id, e).await,
++                        Err(e) => return self.fail(&mut tls, id, e, discard).await,
+                     },
+                     Event::CreateDir(path) => {
+                         if let Err(e) = staging.as_mut().unwrap().create_dir(&path).await {
+-                            return self.fail(&mut tls, id, e).await;
++                            return self.fail(&mut tls, id, e, discard).await;
+                         }
+                     }
+                     Event::CreateFile(path) => {
+                         if let Err(e) = staging.as_mut().unwrap().create_file(&path).await {
+-                            return self.fail(&mut tls, id, e).await;
++                            return self.fail(&mut tls, id, e, discard).await;
+                         }
+                     }
+                     Event::Data(data) => {
+                         if let Err(e) = staging.as_mut().unwrap().write(&data).await {
+-                            return self.fail(&mut tls, id, e).await;
++                            return self.fail(&mut tls, id, e, discard).await;
+                         }
+                     }
+                     Event::EndFile => {
+                         if let Err(e) = staging.as_mut().unwrap().end_file().await {
+-                            return self.fail(&mut tls, id, e).await;
++                            return self.fail(&mut tls, id, e, discard).await;
+                         }
+                     }
+                     Event::UploadComplete => {
++                        held.update(|s| s.busy = false);
++                        let since_accept = accepted_at.map(|t| t.elapsed());
++                        // Whether the sender had finished its request when
++                        // the archive ended says what an early answer
++                        // (UP-11) meets.
++                        tracing::info!(
++                            peer = %self.peer,
++                            legacy = legacy_ask,
++                            body_bytes = conn.upload_progress().map(|p| p.0),
++                            content_length = ?conn.upload_progress().and_then(|p| p.1),
++                            body_ended = ?conn.upload_body_ended(),
++                            since_accept_ms = since_accept.map(|t| t.as_millis() as u64),
++                            "upload complete"
++                        );
++                        if discard {
++                            // Dropping staging removes the second copy.
++                            staging = None;
++                            if let Some((sender_id, files)) = &offered {
++                                self.recent.lock().unwrap().completed(
++                                    *self.peer.ip(),
++                                    sender_id,
++                                    files,
++                                    Instant::now(),
++                                );
++                            }
++                            tracing::info!(peer = %self.peer, "identical re-send discarded, nothing saved");
++                            conn.finish_upload_at(Ok(()), since_accept);
++                            continue;
++                        }
+                         if let Some((received, total)) = conn.upload_progress()
+                             && gate.last_due(received)
+                         {
+                             let _ = self.events.try_send(ReceiverEvent::Progress { id, received, total });
+                         }
+-                        held.update(|s| s.busy = false);
+                         let result = staging.take().unwrap().finish().await;
+-                        conn.finish_upload(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
++                        if result.is_ok()
++                            && let Some((sender_id, files)) = &offered
++                        {
++                            self.recent.lock().unwrap().completed(
++                                *self.peer.ip(),
++                                sender_id,
++                                files,
++                                Instant::now(),
++                            );
++                        }
++                        conn.finish_upload_at(
++                            result.as_ref().map(|_| ()).map_err(|e| e.to_string()),
++                            since_accept,
++                        );
+                         let event = match result {
+                             Ok(paths) => ReceiverEvent::Received { id, paths },
+                             Err(e) => ReceiverEvent::Failed {
+@@ -545,15 +741,37 @@
+                         // Dropping staging removes it and everything in it.
+                         staging = None;
+                         held.update(|s| s.busy = false);
+-                        let _ = self.events.send(ReceiverEvent::Failed { id, reason }).await;
++                        if !discard {
++                            let _ = self.events.send(ReceiverEvent::Failed { id, reason }).await;
++                        }
+                     }
+                     Event::Close => {
+                         let _ = tls.shutdown().await;
++                        let mut peer_closed = eof;
++                        if !eof
++                            && conn.quirks_active()
++                            && let Some(wait) = quirks.wait_for_peer_fin
++                        {
++                            let (closed, read) = await_peer_close(&mut tls, &mut buf, wait).await;
++                            peer_closed = closed;
++                            bytes_after_response += read;
++                        }
++                        if let Some(at) = responded_at {
++                            tracing::info!(
++                                peer = %self.peer,
++                                peer_closed_first = eof,
++                                peer_closed,
++                                after_response_ms = at.elapsed().as_millis() as u64,
++                                bytes_after_response,
++                                "upload connection closed"
++                            );
++                        }
+                         return Ok(());
+                     }
+                 }
+             }
+             if staging.is_some()
++                && !discard
+                 && let Some((received, total)) = conn.upload_progress()
+                 && gate.due(Instant::now(), received)
+             {
+@@ -564,7 +782,11 @@
+                 read = tls.read(&mut buf), if !eof => {
+                     match read {
+                         Ok(0) => {
+-                            tracing::debug!(peer = %self.peer, "<- end of stream");
++                            tracing::debug!(
++                                peer = %self.peer,
++                                after_response_ms = responded_at.map(|t| t.elapsed().as_millis() as u64),
++                                "<- end of stream"
++                            );
+                             eof = true;
+                             conn.receive_eof();
+                         }
+@@ -574,12 +796,15 @@
+                             }
+                             let now = Instant::now();
+                             idle = now + idle_timeout;
++                            if responded_at.is_some() {
++                                bytes_after_response += n as u64;
++                            }
+                             if staging.is_some() {
+                                 window.0 += n as u64;
+                                 if now >= window.1 {
+                                     if window.0 < MIN_UPLOAD_BYTES {
+                                         let e = io::Error::new(io::ErrorKind::TimedOut, "upload too slow");
+-                                        return self.fail(&mut tls, id, e).await;
++                                        return self.fail(&mut tls, id, e, discard).await;
+                                     }
+                                     window = (0, now + RATE_WINDOW);
+                                 }
+@@ -592,7 +817,7 @@
+                             if prompting {
+                                 let _ = self.events.try_send(ReceiverEvent::Withdrawn { id });
+                             }
+-                            if staging.is_some() {
++                            if staging.is_some() && !discard {
+                                 let _ = self.events.send(ReceiverEvent::Failed { id, reason: e.to_string() }).await;
+                             }
+                             return Err(e);
+@@ -616,6 +841,8 @@
+                     let reply = reply.unwrap_or(Answer::Decline);
+                     if reply == Answer::Decline {
+                         held.update(|s| s.busy = false);
++                    } else {
++                        accepted_at = Some(Instant::now());
+                     }
+                     conn.answer(reply);
+                     // The prompt's time doesn't count: the sender gets the
+@@ -631,6 +858,7 @@
+         tls: &mut S,
+         id: u64,
+         e: io::Error,
++        quiet: bool,
+     ) -> io::Result<()> {
+         let _ = tls
+             .write_all(&crate::proto::http::response(
+@@ -641,13 +869,16 @@
+             .await;
+         let _ = tls.flush().await;
+         let _ = tls.shutdown().await;
+-        let _ = self
+-            .events
+-            .send(ReceiverEvent::Failed {
+-                id,
+-                reason: e.to_string(),
+-            })
+-            .await;
++        // `quiet`: a discarded re-send, which the frontend never heard of.
++        if !quiet {
++            let _ = self
++                .events
++                .send(ReceiverEvent::Failed {
++                    id,
++                    reason: e.to_string(),
++                })
++                .await;
++        }
+         Err(e)
+     }
+ }
+@@ -669,6 +900,253 @@
+         assert!(gate.last_due(30));
+     }
+ 
++    fn file(name: &str) -> AskFile {
++        AskFile {
++            name: name.into(),
++            file_type: "public.png".into(),
++            size: None,
++            bom_path: format!("./{name}"),
++            is_directory: false,
++        }
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_repeated_ask_is_recognised_for_a_minute() {
++        let t0 = Instant::now();
++        let mut recent = RecentUploads::default();
++        let files = [file("IMG_0237.PNG")];
++        recent.completed(addr(1), "1f42a0a9bebe", &files, t0);
++        let at = t0 + Duration::from_secs(4);
++        assert_eq!(
++            recent.resend(addr(1), "1f42a0a9bebe", &files, at),
++            Some(Resend::Identical(Duration::from_secs(4)))
++        );
++        // The same name among other files, or with another type: seen, but
++        // not identical.
++        let mut other = file("IMG_0237.PNG");
++        other.file_type = "public.jpeg".into();
++        assert_eq!(
++            recent.resend(addr(1), "1f42a0a9bebe", &[other], at),
++            Some(Resend::SameName(Duration::from_secs(4)))
++        );
++        assert_eq!(
++            recent.resend(addr(1), "1f42a0a9bebe", &[file("a"), file("IMG_0237.PNG")], at),
++            Some(Resend::SameName(Duration::from_secs(4)))
++        );
++        // Another file, sender, address, or a minute later: not a re-send.
++        assert_eq!(recent.resend(addr(1), "1f42a0a9bebe", &[file("IMG_0238.PNG")], at), None);
++        assert_eq!(recent.resend(addr(1), "000000000000", &files, at), None);
++        assert_eq!(recent.resend(addr(2), "1f42a0a9bebe", &files, at), None);
++        assert_eq!(recent.resend(addr(1), "1f42a0a9bebe", &files, t0 + RESEND_WINDOW), None);
++        // A re-send that completes counts from its own time, and the list
++        // stays bounded.
++        recent.completed(addr(1), "1f42a0a9bebe", &files, t0 + Duration::from_secs(50));
++        assert_eq!(recent.0.len(), 1);
++        assert!(recent.resend(addr(1), "1f42a0a9bebe", &files, t0 + Duration::from_secs(100)).is_some());
++        for n in 0..2 * MAX_RECENT as u16 {
++            recent.completed(addr(10 + n), "x", &files, t0 + Duration::from_secs(100));
++        }
++        assert_eq!(recent.0.len(), MAX_RECENT);
++    }
++
++    // spec: SEC-4
++    #[test]
++    fn file_names_in_the_log_are_escaped_and_few() {
++        let files: Vec<AskFile> = ["a\nb", "2", "3", "4", "5", "6"].into_iter().map(file).collect();
++        assert_eq!(describe_names(&files), r#""a\nb", "2", "3", "4" and 2 more"#);
++        assert_eq!(describe_names(&files[1..2]), r#""2""#);
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn waiting_for_the_peers_close_ends_at_its_close_or_the_time() {
++        use tokio::io::AsyncWriteExt;
++        let mut buf = [0; 64];
++        let (mut ours, mut theirs) = tokio::io::duplex(64);
++        theirs.write_all(b"0\r\n\r\n").await.unwrap();
++        drop(theirs);
++        assert_eq!(await_peer_close(&mut ours, &mut buf, Duration::from_secs(2)).await, (true, 5));
++
++        let (mut ours, mut theirs) = tokio::io::duplex(64);
++        theirs.write_all(b"abc").await.unwrap();
++        let start = Instant::now();
++        assert_eq!(await_peer_close(&mut ours, &mut buf, Duration::from_secs(2)).await, (false, 3));
++        assert_eq!(start.elapsed(), Duration::from_secs(2));
++    }
++
++    /// A receiver on the loopback address, and where it saves.
++    async fn serve(quirks: &str) -> (SocketAddrV6, mpsc::Receiver<ReceiverEvent>, tempfile::TempDir) {
++        use crate::proto::receiver::RxQuirks;
++        let _ = rustls::crypto::ring::default_provider().install_default();
++        let dir = tempfile::tempdir().unwrap();
++        let mut config = Config::new("Receiver");
++        config.rx_quirks = RxQuirks::parse(quirks).0;
++        let (receiver, events) = Receiver::bind(
++            SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0),
++            &Identity::generate().unwrap(),
++            Options::new(config, dir.path().to_path_buf()),
++        )
++        .await
++        .unwrap();
++        let addr = receiver.local_addr().unwrap();
++        tokio::spawn(receiver.run());
++        (addr, events, dir)
++    }
++
++    /// Sends a legacy `/Ask` for `a.txt` and its `/Upload` on one
++    /// connection, as an iPad does, accepting the prompt if there is one.
++    /// Returns the two status lines and whether the receiver then closed.
++    async fn legacy_transfer(
++        addr: SocketAddrV6,
++        events: &mut mpsc::Receiver<ReceiverEvent>,
++        prompted: bool,
++    ) -> (String, String, bool) {
++        use crate::proto::archive::compress::{Compressor, Encoder};
++        use crate::proto::archive::cpio::{Entry, odc_header, odc_trailer};
++        use crate::proto::plist::{self, Dict, Value};
++        use crate::proto::{http, sender::ResponseReader};
++
++        let stream = TcpStream::connect(addr).await.unwrap();
++        let connector = tokio_rustls::TlsConnector::from(tls::client_config(None).unwrap());
++        let mut tls = connector.connect(tls::server_name(), stream).await.unwrap();
++        let mut reader = ResponseReader::new();
++        let mut buf = vec![0; 16 << 10];
++
++        let ask = plist::to_bytes(&Value::Dict(Dict::from([
++            ("SenderID".into(), Value::String("1f42a0a9bebe".into())),
++            ("SenderComputerName".into(), Value::String("iPad".into())),
++            (
++                "Files".into(),
++                Value::Array(vec![Value::Dict(Dict::from([
++                    ("FileName".into(), Value::String("a.txt".into())),
++                    ("FileBomPath".into(), Value::String("./a.txt".into())),
++                    ("FileIsDirectory".into(), Value::Bool(false)),
++                    ("FileType".into(), Value::String("public.plain-text".into())),
++                ]))]),
++            ),
++        ])));
++        let mut request = http::post_head("/Ask", &[("Content-Length", &ask.len().to_string())]);
++        request.extend(ask);
++        tls.write_all(&request).await.unwrap();
++        tls.flush().await.unwrap();
++        if prompted {
++            match timeout(Duration::from_secs(10), events.recv()).await {
++                Ok(Some(ReceiverEvent::Request(request))) => request.accept(),
++                other => panic!("no prompt: {other:?}"),
++            }
++        }
++        let ask_status = loop {
++            let n = tls.read(&mut buf).await.unwrap();
++            assert!(n > 0, "closed before answering /Ask");
++            if let Some(response) = reader.receive(&buf[..n]).unwrap() {
++                break response.status.to_string();
++            }
++        };
++
++        let data = b"hello";
++        let mut raw = odc_header(&Entry {
++            name: "./a.txt".into(),
++            mode: 0o100644,
++            size: data.len() as u64,
++            nlink: 1,
++            ino: 1,
++            uid: 501,
++            gid: 20,
++            mtime: 0,
++        });
++        raw.extend_from_slice(data);
++        raw.extend(odc_trailer());
++        let mut encoder = Encoder::new(Compressor::Gzip, flate2::Compression::fast());
++        let mut body = encoder.write(&raw);
++        body.extend(encoder.finish());
++        let mut request = http::post_head(
++            "/Upload",
++            &[("Content-Type", "application/x-cpio"), ("Transfer-Encoding", "chunked")],
++        );
++        request.extend(http::chunk(&body));
++        request.extend(http::chunk(b""));
++        tls.write_all(&request).await.unwrap();
++        tls.flush().await.unwrap();
++        let mut reader = ResponseReader::new();
++        let upload_status = loop {
++            let n = tls.read(&mut buf).await.unwrap();
++            assert!(n > 0, "closed before answering /Upload");
++            if let Some(response) = reader.receive(&buf[..n]).unwrap() {
++                break response.status.to_string();
++            }
++        };
++        // Whether the receiver closes its side within a second.
++        let closed = matches!(timeout(Duration::from_secs(1), tls.read(&mut buf)).await, Ok(Ok(0)));
++        (ask_status, upload_status, closed)
++    }
++
++    fn saved(dir: &tempfile::TempDir) -> Vec<String> {
++        let mut names: Vec<String> = std::fs::read_dir(dir.path())
++            .unwrap()
++            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
++            .collect();
++        names.sort();
++        names
++    }
++
++    async fn next_received(events: &mut mpsc::Receiver<ReceiverEvent>) {
++        loop {
++            match timeout(Duration::from_secs(10), events.recv()).await {
++                Ok(Some(ReceiverEvent::Received { .. })) => return,
++                Ok(Some(_)) => {}
++                other => panic!("nothing received: {other:?}"),
++            }
++        }
++    }
++
++    #[tokio::test]
++    async fn a_resend_is_saved_twice_by_default() {
++        let (addr, mut events, dir) = serve("").await;
++        for _ in 0..2 {
++            let (ask, upload, closed) = legacy_transfer(addr, &mut events, true).await;
++            assert_eq!((ask.as_str(), upload.as_str()), ("200", "200"));
++            // A chunked upload is answered but not closed (see
++            // `close_after_drain`).
++            assert!(!closed);
++            next_received(&mut events).await;
++        }
++        assert_eq!(saved(&dir), ["a (1).txt", "a.txt"]);
++    }
++
++    #[tokio::test]
++    async fn dedupe_resend_answers_a_resend_without_a_prompt_or_a_second_copy() {
++        let (addr, mut events, dir) = serve("dedupe_resend,close_after_drain").await;
++        let (ask, upload, closed) = legacy_transfer(addr, &mut events, true).await;
++        assert_eq!((ask.as_str(), upload.as_str(), closed), ("200", "200", true));
++        next_received(&mut events).await;
++        // Twice more: each re-send renews the minute.
++        for _ in 0..2 {
++            let (ask, upload, closed) = legacy_transfer(addr, &mut events, false).await;
++            assert_eq!((ask.as_str(), upload.as_str(), closed), ("200", "200", true));
++        }
++        assert_eq!(saved(&dir), ["a.txt"]);
++        // The frontend heard of one transfer only.
++        tokio::time::sleep(Duration::from_millis(100)).await;
++        assert!(events.try_recv().is_err());
++    }
++
++    #[tokio::test]
++    async fn min_transfer_holds_the_upload_response_but_not_the_save() {
++        let (addr, mut events, dir) = serve("min_transfer_ms=600").await;
++        let start = Instant::now();
++        let transfer = tokio::spawn(async move {
++            let result = legacy_transfer(addr, &mut events, true).await;
++            (result, events)
++        });
++        // Saved long before the answer.
++        while saved(&dir) != ["a.txt"] {
++            assert!(start.elapsed() < Duration::from_millis(400), "not saved while held");
++            tokio::time::sleep(Duration::from_millis(10)).await;
++        }
++        let ((ask, upload, closed), _events) = transfer.await.unwrap();
++        assert_eq!((ask.as_str(), upload.as_str(), closed), ("200", "200", true));
++        assert!(start.elapsed() >= Duration::from_millis(600), "{:?}", start.elapsed());
++    }
++
+     fn addr(n: u16) -> Ipv6Addr {
+         Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n)
+     }
+diff -ruN a/crates/owly-airdrop/src/proto/receiver.rs b/crates/owly-airdrop/src/proto/receiver.rs
+--- a/crates/owly-airdrop/src/proto/receiver.rs	2026-11-12 16:11:33.776962267 +0200
++++ b/crates/owly-airdrop/src/proto/receiver.rs	2026-11-12 16:11:33.778723660 +0200
+@@ -31,6 +31,115 @@
+ /// completed, before closing (UP-11).
+ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+ 
++/// With [`RxQuirks::keepalive_upload_response`]: how long the connection
++/// stays open after the upload's response for the sender to close it.
++const KEEPALIVE_LINGER: Duration = Duration::from_secs(10);
++
++/// The longest any quirk's time can be set to.
++const MAX_QUIRK_TIME: Duration = Duration::from_secs(30);
++
++/// Opt-in deviations from the spec's receiver, for finding out by experiment
++/// what a sender that misbehaves needs. All off by default, and then the
++/// receiver behaves exactly as it does without them.
++///
++/// Unless [`all_forms`](Self::all_forms) is set, every quirk but
++/// [`dedupe_resend`](Self::dedupe_resend) applies only to a connection whose
++/// accepted `/Ask` had the legacy form (no `TransferID`, §6.4), so senders of
++/// the current form are answered as before.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct RxQuirks {
++    /// Apply the quirks to current-form senders too.
++    pub all_forms: bool,
++    /// Add `ReceiverMediaCapabilities` and `SupportsContactExchange: false`
++    /// to the `/Ask` response.
++    pub ask_response_extra_fields: bool,
++    /// Send `Connection: keep-alive` with the `/Ask` response.
++    pub ask_response_connection_keepalive: bool,
++    /// Leave `Connection: close` out of the `/Upload` response and let the
++    /// sender close, for up to [`KEEPALIVE_LINGER`].
++    pub keepalive_upload_response: bool,
++    /// Answer `/Upload` with an empty binary plist dictionary and a
++    /// `Content-Type`, rather than an empty body.
++    pub upload_response_plist: bool,
++    /// Close the connection once the rest of an answered upload's body has
++    /// been read. Without it, an upload whose body went on past the
++    /// archive's trailer, as every chunked one does, is answered with
++    /// `Connection: close` but never closed from this side: the driver drops
++    /// the socket at its idle timeout.
++    pub close_after_drain: bool,
++    /// Hold the `/Upload` response until the request body has ended (a
++    /// chunked body's last chunk included), or this long, rather than answer
++    /// at the archive's trailer (UP-11).
++    pub upload_wait_body_end: Option<Duration>,
++    /// Hold the `/Upload` response this long after the upload is saved.
++    pub delay_upload_response: Option<Duration>,
++    /// Hold the `/Upload` response until this long after the `/Ask` was
++    /// accepted, so a small transfer doesn't complete at once. A transfer
++    /// that took longer isn't held.
++    pub min_transfer: Option<Duration>,
++    /// Driver: after closing, wait this long for the sender's own close
++    /// before dropping the socket.
++    pub wait_for_peer_fin: Option<Duration>,
++    /// Driver: accept an `/Ask` that repeats, from the same sender, the files
++    /// of an upload completed in the last minute, without asking again, and
++    /// discard its upload rather than save a second copy. Applies to both
++    /// forms.
++    pub dedupe_resend: bool,
++}
++
++impl RxQuirks {
++    /// Reads a comma-separated list such as
++    /// `min_transfer_ms=1500,keepalive_upload_response`. Returns the quirks
++    /// and the entries it didn't understand, which change nothing.
++    pub fn parse(list: &str) -> (Self, Vec<String>) {
++        let mut quirks = RxQuirks::default();
++        let mut unknown = Vec::new();
++        for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
++            let (name, value) = match entry.split_once('=') {
++                Some((name, value)) => (name.trim(), Some(value.trim())),
++                None => (entry, None),
++            };
++            let flag = match value {
++                None | Some("1" | "true" | "on") => Some(true),
++                Some("0" | "false" | "off") => Some(false),
++                Some(_) => None,
++            };
++            // A time in milliseconds, or `default` when none is given.
++            let time = |default: Option<u64>| {
++                let ms = match value {
++                    Some(v) => v.parse::<u64>().ok(),
++                    None => default,
++                }?;
++                Some((ms > 0).then(|| Duration::from_millis(ms).min(MAX_QUIRK_TIME)))
++            };
++            let understood = match name {
++                "all_forms" => flag.map(|f| quirks.all_forms = f),
++                "ask_response_extra_fields" => flag.map(|f| quirks.ask_response_extra_fields = f),
++                "ask_response_connection_keepalive" => {
++                    flag.map(|f| quirks.ask_response_connection_keepalive = f)
++                }
++                "keepalive_upload_response" => flag.map(|f| quirks.keepalive_upload_response = f),
++                "upload_response_plist" => flag.map(|f| quirks.upload_response_plist = f),
++                "close_after_drain" => flag.map(|f| quirks.close_after_drain = f),
++                "dedupe_resend" => flag.map(|f| quirks.dedupe_resend = f),
++                "upload_wait_body_end" | "upload_wait_body_end_ms" => {
++                    time(Some(1500)).map(|t| quirks.upload_wait_body_end = t)
++                }
++                "delay_upload_response_ms" => time(None).map(|t| quirks.delay_upload_response = t),
++                "min_transfer_ms" => time(None).map(|t| quirks.min_transfer = t),
++                "wait_for_peer_fin" | "wait_for_peer_fin_ms" => {
++                    time(Some(2000)).map(|t| quirks.wait_for_peer_fin = t)
++                }
++                _ => None,
++            };
++            if understood.is_none() {
++                unknown.push(entry.to_string());
++            }
++        }
++        (quirks, unknown)
++    }
++}
++
+ #[derive(Debug, Clone)]
+ pub struct Limits {
+     pub http: http::Limits,
+@@ -67,6 +176,8 @@
+     pub media_capabilities: Vec<u8>,
+     pub ask_timeout: Duration,
+     pub limits: Limits,
++    /// Experiments, all off by default.
++    pub rx_quirks: RxQuirks,
+ }
+ 
+ impl Config {
+@@ -77,6 +188,7 @@
+             media_capabilities: br#"{"Version":1}"#.to_vec(),
+             ask_timeout: ASK_TIMEOUT,
+             limits: Limits::default(),
++            rx_quirks: RxQuirks::default(),
+         }
+     }
+ }
+@@ -138,8 +250,20 @@
+     Finishing {
+         body: Option<BodyDecoder>,
+     },
++    /// The upload is saved and a quirk holds its response back. What still
++    /// arrives of the body is read meanwhile.
++    Holding {
++        body: Option<BodyDecoder>,
++        /// Respond as soon as the body ends, rather than only at the timer.
++        until_body_end: bool,
++        /// A further hold to start once the body has ended.
++        then: Option<Duration>,
++    },
+     /// The response is out; reading what's left of the body before closing.
+     Draining(BodyDecoder),
++    /// The response is out without `Connection: close`; waiting for the
++    /// sender to close. Anything it sends is discarded.
++    Lingering,
+     Closed,
+ }
+ 
+@@ -181,6 +305,11 @@
+     /// Upload body bytes decoded so far, and the body's declared length.
+     upload_received: u64,
+     upload_total: Option<u64>,
++    /// Whether the quirks apply to this connection: set when its `/Ask` is
++    /// accepted.
++    quirky: bool,
++    /// The `/Upload` request's framing and headers, for logs.
++    upload_head: Option<String>,
+ }
+ 
+ impl Connection {
+@@ -194,6 +323,31 @@
+             events: VecDeque::new(),
+             upload_received: 0,
+             upload_total: None,
++            quirky: false,
++            upload_head: None,
++        }
++    }
++
++    /// Whether [`Config::rx_quirks`] apply to this connection: its accepted
++    /// `/Ask` had the legacy form, or they're set for all forms.
++    pub fn quirks_active(&self) -> bool {
++        self.quirky
++    }
++
++    /// The `/Upload` request's head, for logs: the headers that say how the
++    /// body is framed, and the names of the others. The sender's bytes,
++    /// escaped and cut short (SEC-4).
++    pub fn upload_head(&self) -> Option<&str> {
++        self.upload_head.as_deref()
++    }
++
++    /// Between [`Event::UploadComplete`] and [`Connection::finish_upload`]:
++    /// whether the request body had ended when the archive did. `false` when
++    /// more of it, such as a chunked body's last chunk, was still to come.
++    pub fn upload_body_ended(&self) -> Option<bool> {
++        match &self.state {
++            State::Finishing { body } => Some(body.is_none()),
++            _ => None,
+         }
+     }
+ 
+@@ -228,18 +382,30 @@
+         self.events.push_back(Event::SetTimer(None));
+         match answer {
+             Answer::Accept => {
+-                let body = plist::to_bytes(
+-                    &AskResponse {
+-                        receiver_computer_name: self.config.computer_name.clone(),
+-                        receiver_model_name: self.config.model_name.clone(),
++                let config = self.config.clone();
++                let quirks = &config.rx_quirks;
++                self.quirky = quirks.all_forms || ask.transfer_id.is_none();
++                let mut response = AskResponse {
++                    receiver_computer_name: config.computer_name.clone(),
++                    receiver_model_name: config.model_name.clone(),
++                }
++                .to_plist();
++                let mut headers = vec![("Content-Type", "application/octet-stream")];
++                if self.quirky {
++                    if quirks.ask_response_extra_fields
++                        && let plist::Value::Dict(d) = &mut response
++                    {
++                        d.insert(
++                            "ReceiverMediaCapabilities".into(),
++                            plist::Value::Data(config.media_capabilities.clone()),
++                        );
++                        d.insert("SupportsContactExchange".into(), false.into());
++                    }
++                    if quirks.ask_response_connection_keepalive {
++                        headers.push(("Connection", "keep-alive"));
+                     }
+-                    .to_plist(),
+-                );
+-                self.transmit(http::response(
+-                    200,
+-                    &[("Content-Type", "application/octet-stream")],
+-                    &body,
+-                ));
++                }
++                self.transmit(http::response(200, &headers, &plist::to_bytes(&response)));
+                 if let Offer::Urls(urls) = &ask.offer {
+                     self.events.push_back(Event::Urls(urls.clone()));
+                 }
+@@ -262,30 +428,122 @@
+     pub fn timeout(&mut self) {
+         match self.state {
+             State::Prompting(_) => self.decline(),
+-            State::Draining(_) => self.close(),
++            State::Draining(_) | State::Lingering => self.close(),
++            // The hold is over, whether or not the body ended.
++            State::Holding { .. } => {
++                if let State::Holding { body, .. } = std::mem::replace(&mut self.state, State::Head)
++                {
++                    self.respond_upload(body);
++                }
++            }
+             _ => {}
+         }
+     }
+ 
+     /// The result of moving a completed upload into place.
+     pub fn finish_upload(&mut self, result: Result<(), String>) {
++        self.finish_upload_at(result, None);
++    }
++
++    /// [`Connection::finish_upload`], given how long ago the `/Ask` was
++    /// accepted, which [`RxQuirks::min_transfer`] needs. Without it that
++    /// quirk does nothing.
++    pub fn finish_upload_at(&mut self, result: Result<(), String>, since_accept: Option<Duration>) {
+         let State::Finishing { body } = std::mem::replace(&mut self.state, State::Head) else {
+             return;
+         };
+-        match result {
+-            Ok(()) => {
+-                // UP-5.
+-                self.transmit(http::response(200, &[("Connection", "close")], b""));
+-                match body {
+-                    Some(decoder) if !self.eof => {
+-                        self.events.push_back(Event::SetTimer(Some(DRAIN_TIMEOUT)));
+-                        self.state = State::Draining(decoder);
+-                    }
+-                    _ => self.close(),
++        if result.is_err() {
++            self.fail(500);
++            return;
++        }
++        let quirks = &self.config.rx_quirks;
++        let (wait, hold) = if self.quirky {
++            let rest = match (quirks.min_transfer, since_accept) {
++                (Some(min), Some(since)) => min.saturating_sub(since),
++                _ => Duration::ZERO,
++            };
++            let hold = rest.max(quirks.delay_upload_response.unwrap_or_default());
++            (quirks.upload_wait_body_end, (!hold.is_zero()).then_some(hold))
++        } else {
++            (None, None)
++        };
++        let body_pending = body.is_some() && !self.eof;
++        match (wait, hold) {
++            (Some(wait), then) if body_pending => {
++                self.events.push_back(Event::SetTimer(Some(wait)));
++                self.state = State::Holding {
++                    body,
++                    until_body_end: true,
++                    then,
++                };
++            }
++            (_, Some(hold)) => {
++                self.events.push_back(Event::SetTimer(Some(hold)));
++                self.state = State::Holding {
++                    body,
++                    until_body_end: false,
++                    then: None,
++                };
++            }
++            _ => self.respond_upload(body),
++        }
++    }
++
++    /// Answers a saved upload (UP-5), then reads what's left of its body, if
++    /// anything, and closes.
++    fn respond_upload(&mut self, body: Option<BodyDecoder>) {
++        let quirks = &self.config.rx_quirks;
++        let keepalive = self.keepalive();
++        let plist = if self.quirky && quirks.upload_response_plist {
++            plist::to_bytes(&plist::Value::Dict(plist::Dict::new()))
++        } else {
++            Vec::new()
++        };
++        let mut headers = Vec::new();
++        if !plist.is_empty() {
++            headers.push(("Content-Type", "application/octet-stream"));
++        }
++        if !keepalive {
++            headers.push(("Connection", "close"));
++        }
++        self.transmit(http::response(200, &headers, &plist));
++        match body {
++            Some(decoder) if !self.eof => {
++                self.events.push_back(Event::SetTimer(Some(DRAIN_TIMEOUT)));
++                self.state = State::Draining(decoder);
++            }
++            _ if keepalive && !self.eof => self.linger(),
++            _ => self.close_now(),
++        }
++    }
++
++    fn keepalive(&self) -> bool {
++        self.quirky && self.config.rx_quirks.keepalive_upload_response
++    }
++
++    fn linger(&mut self) {
++        self.events
++            .push_back(Event::SetTimer(Some(KEEPALIVE_LINGER)));
++        self.state = State::Lingering;
++    }
++
++    /// Reads what has arrived of a body that's being discarded. True once
++    /// it's over: it ended, the peer closed, or it's malformed.
++    fn drain(&mut self, body: &mut Option<BodyDecoder>) -> bool {
++        let Some(decoder) = body else {
++            return true;
++        };
++        while !decoder.is_done() {
++            match decoder.decode(&self.input) {
++                Ok(step) if step.consumed > 0 => {
++                    self.input.drain(..step.consumed);
+                 }
++                Ok(_) if !self.eof => return false,
++                _ => break,
+             }
+-            Err(_) => self.fail(500),
+         }
++        *body = None;
++        true
+     }
+ 
+     /// The next thing to do, if any.
+@@ -312,6 +570,15 @@
+         }
+     }
+ 
++    /// [`Connection::close`] for use inside [`Connection::step`], which has
++    /// already marked the state closed, so that `close` there emits nothing.
++    fn close_now(&mut self) {
++        if matches!(self.state, State::Closed) {
++            self.state = State::Head;
++        }
++        self.close();
++    }
++
+     /// Answers with an error status and closes (SEC-8).
+     fn fail(&mut self, status: u16) {
+         self.transmit(http::response(status, &[("Connection", "close")], b""));
+@@ -351,23 +618,66 @@
+                 self.state = State::Finishing { body };
+                 false
+             }
+-            State::Draining(mut decoder) => {
+-                while !decoder.is_done() {
+-                    match decoder.decode(&self.input) {
+-                        Ok(step) if step.consumed > 0 => {
+-                            self.input.drain(..step.consumed);
+-                        }
+-                        Ok(_) if !self.eof => {
+-                            self.state = State::Draining(decoder);
+-                            return false;
+-                        }
+-                        _ => break,
++            State::Holding {
++                mut body,
++                until_body_end,
++                then,
++            } => {
++                let ended = self.drain(&mut body);
++                if !(until_body_end && ended) {
++                    self.state = State::Holding {
++                        body,
++                        until_body_end,
++                        then,
++                    };
++                    return false;
++                }
++                match then {
++                    Some(hold) => {
++                        self.events.push_back(Event::SetTimer(Some(hold)));
++                        self.state = State::Holding {
++                            body,
++                            until_body_end: false,
++                            then: None,
++                        };
++                    }
++                    None => {
++                        self.events.push_back(Event::SetTimer(None));
++                        self.respond_upload(body);
+                     }
+                 }
++                true
++            }
++            State::Draining(decoder) => {
++                let mut body = Some(decoder);
++                if !self.drain(&mut body) {
++                    self.state = State::Draining(body.expect("still draining"));
++                    return false;
++                }
++                if self.keepalive() && !self.eof {
++                    self.linger();
++                    return true;
++                }
+                 self.events.push_back(Event::SetTimer(None));
+-                self.close();
++                if self.quirky && self.config.rx_quirks.close_after_drain {
++                    self.close_now();
++                } else {
++                    // The state is already closed here, so this emits no
++                    // `Event::Close`: the caller isn't told to close.
++                    self.close();
++                }
+                 true
+             }
++            State::Lingering => {
++                self.input.clear();
++                if self.eof {
++                    self.events.push_back(Event::SetTimer(None));
++                    self.close_now();
++                    return true;
++                }
++                self.state = State::Lingering;
++                false
++            }
+         }
+     }
+ 
+@@ -610,6 +920,7 @@
+             }
+         };
+         self.slots.upload = true;
++        self.upload_head = Some(describe_upload_head(&head));
+         self.upload_received = 0;
+         self.upload_total = match head.body {
+             http::BodyKind::Length(n) => Some(n),
+@@ -707,6 +1018,36 @@
+     }
+ }
+ 
++/// An `/Upload` head for the log: the values of the headers that frame the
++/// body or tie it to its `/Ask`, and only the names of the rest, which can
++/// hold tokens. The sender's bytes, so escaped and cut short (SEC-4).
++fn describe_upload_head(head: &RequestHead) -> String {
++    const SHOWN: [&str; 5] = [
++        "Content-Length",
++        "Transfer-Encoding",
++        "Content-Type",
++        "Expect",
++        "TransferID",
++    ];
++    let mut out = String::new();
++    for name in SHOWN {
++        let value = match head.headers.get(name) {
++            Some(v) => format!("{:?}", v.chars().take(64).collect::<String>()),
++            None if head.headers.count(name) > 1 => "repeated".into(),
++            None => "absent".into(),
++        };
++        out.push_str(&format!("{name} {value}, "));
++    }
++    let others: Vec<String> = head
++        .headers
++        .iter()
++        .filter(|(n, _)| !SHOWN.iter().any(|s| s.eq_ignore_ascii_case(n)))
++        .map(|(n, _)| n.chars().take(32).collect())
++        .collect();
++    out.push_str(&format!("other headers [{}]", others.join(", ")));
++    out
++}
++
+ #[derive(Debug)]
+ enum UploadError {
+     Http(http::Error),
+@@ -796,6 +1137,451 @@
+         )]))
+     }
+ 
++    const ID: &str = "A3F34E01-0000-4000-8000-0000000000AA";
++    const PLAIN_OK: &[u8] = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
++
++    fn config(quirks: &str) -> Arc<Config> {
++        let mut config = Config::new("Receiver");
++        let (parsed, unknown) = RxQuirks::parse(quirks);
++        assert!(unknown.is_empty(), "{unknown:?}");
++        config.rx_quirks = parsed;
++        Arc::new(config)
++    }
++
++    /// Polls everything out, finishing the upload as the driver does.
++    fn run(connection: &mut Connection, since_accept: Option<Duration>) -> Vec<Event> {
++        let mut events = Vec::new();
++        while let Some(event) = connection.poll() {
++            if event == Event::UploadComplete {
++                connection.finish_upload_at(Ok(()), since_accept);
++            }
++            events.push(event);
++        }
++        events
++    }
++
++    /// The HTTP messages among `events`, as text.
++    fn sent(events: &[Event]) -> Vec<String> {
++        events
++            .iter()
++            .filter_map(|e| match e {
++                Event::Transmit(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
++                _ => None,
++            })
++            .collect()
++    }
++
++    fn timers(events: &[Event]) -> Vec<Option<Duration>> {
++        events
++            .iter()
++            .filter_map(|e| match e {
++                Event::SetTimer(t) => Some(*t),
++                _ => None,
++            })
++            .collect()
++    }
++
++    /// A connection that accepted an `/Ask` for `a.txt`, in the legacy form
++    /// or, with `transfer_id`, the current one, and the `/Ask` response.
++    fn accepted_with(config: Arc<Config>, transfer_id: Option<&str>) -> (Connection, Vec<u8>) {
++        let mut ask = offered(&[("a.txt", "./a.txt", false)]);
++        if let (Some(id), plist::Value::Dict(d)) = (transfer_id, &mut ask) {
++            d.insert(
++                "TransferID".into(),
++                plist::Value::Dict(BTreeMap::from([("id".into(), plist::Value::String(id.into()))])),
++            );
++        }
++        let mut connection = Connection::new(config);
++        connection.ask(&ask);
++        drain(&mut connection);
++        connection.accept();
++        let events = run(&mut connection, None);
++        let Some(Event::Transmit(response)) = events.into_iter().find(|e| matches!(e, Event::Transmit(_)))
++        else {
++            panic!("no /Ask response")
++        };
++        (connection, response)
++    }
++
++    /// A gzip odc archive holding `a.txt`.
++    fn archive() -> Vec<u8> {
++        use crate::proto::archive::compress::Encoder;
++        use crate::proto::archive::cpio::{Entry, odc_header, odc_trailer};
++        let data = b"hello";
++        let mut raw = odc_header(&Entry {
++            name: "./a.txt".into(),
++            mode: 0o100644,
++            size: data.len() as u64,
++            nlink: 1,
++            ino: 1,
++            uid: 501,
++            gid: 20,
++            mtime: 0,
++        });
++        raw.extend_from_slice(data);
++        raw.extend(odc_trailer());
++        let mut encoder = Encoder::new(Compressor::Gzip, flate2::Compression::fast());
++        let mut out = encoder.write(&raw);
++        out.extend(encoder.finish());
++        out
++    }
++
++    /// A chunked `/Upload` of [`archive`], without its last, empty chunk.
++    fn upload_without_last_chunk(transfer_id: Option<&str>) -> Vec<u8> {
++        let mut headers = vec![
++            ("Content-Type", "application/x-cpio"),
++            ("Transfer-Encoding", "chunked"),
++        ];
++        if let Some(id) = transfer_id {
++            headers.push(("TransferID", id));
++        }
++        let mut request = http::post_head("/Upload", &headers);
++        request.extend(http::chunk(&archive()));
++        request
++    }
++
++    /// An `/Upload` of [`archive`] with a `Content-Length`: its body has
++    /// ended when the archive has.
++    fn whole_upload(transfer_id: Option<&str>) -> Vec<u8> {
++        let body = archive();
++        let length = body.len().to_string();
++        let mut headers = vec![("Content-Type", "application/x-cpio"), ("Content-Length", &length)];
++        if let Some(id) = transfer_id {
++            headers.push(("TransferID", id));
++        }
++        let mut request = http::post_head("/Upload", &headers);
++        request.extend(body);
++        request
++    }
++
++    fn ask_response_keys(response: &[u8]) -> Vec<String> {
++        let end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
++        let value = plist::from_bytes(&response[end..], &plist::Limits::default()).unwrap();
++        value.as_dict().unwrap().keys().cloned().collect()
++    }
++
++    const EVERY_QUIRK: &str = "ask_response_extra_fields,ask_response_connection_keepalive,\
++        keepalive_upload_response,upload_response_plist,close_after_drain,upload_wait_body_end=700,\
++        delay_upload_response_ms=300,min_transfer_ms=1500,wait_for_peer_fin,dedupe_resend";
++
++    #[test]
++    fn quirk_lists_parse_and_report_what_they_do_not_know() {
++        assert_eq!(RxQuirks::parse(""), (RxQuirks::default(), vec![]));
++        let (quirks, unknown) = RxQuirks::parse(EVERY_QUIRK);
++        assert!(unknown.is_empty());
++        assert_eq!(
++            quirks,
++            RxQuirks {
++                all_forms: false,
++                ask_response_extra_fields: true,
++                ask_response_connection_keepalive: true,
++                keepalive_upload_response: true,
++                upload_response_plist: true,
++                close_after_drain: true,
++                upload_wait_body_end: Some(Duration::from_millis(700)),
++                delay_upload_response: Some(Duration::from_millis(300)),
++                min_transfer: Some(Duration::from_millis(1500)),
++                wait_for_peer_fin: Some(Duration::from_millis(2000)),
++                dedupe_resend: true,
++            }
++        );
++        // Defaults, `=true`/`=0` spellings, spaces, a cap, and what isn't a
++        // quirk: a time without a number, a flag with one, a stray name.
++        let (quirks, unknown) = RxQuirks::parse(
++            " dedupe_resend=true , all_forms=0, upload_wait_body_end, min_transfer_ms=999999, \
++             delay_upload_response_ms, keepalive_upload_response=7, nonsense, min_transfer_ms=x",
++        );
++        assert!(quirks.dedupe_resend && !quirks.all_forms && !quirks.keepalive_upload_response);
++        assert_eq!(quirks.upload_wait_body_end, Some(Duration::from_millis(1500)));
++        assert_eq!(quirks.min_transfer, Some(MAX_QUIRK_TIME));
++        assert_eq!(quirks.delay_upload_response, None);
++        assert_eq!(
++            unknown,
++            ["delay_upload_response_ms", "keepalive_upload_response=7", "nonsense", "min_transfer_ms=x"]
++        );
++        // Zero switches a time off.
++        assert_eq!(RxQuirks::parse("min_transfer_ms=0").0, RxQuirks::default());
++    }
++
++    // spec: UP-5, UP-11
++    #[test]
++    fn without_quirks_a_legacy_upload_is_answered_as_ever() {
++        let (mut connection, ask_response) = accepted_with(config(""), None);
++        assert!(ask_response.starts_with(
++            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
++        ));
++        assert_eq!(ask_response_keys(&ask_response), ["ReceiverComputerName", "ReceiverModelName"]);
++        // At the trailer, before the body's last chunk, then it drains.
++        connection.receive(&upload_without_last_chunk(None));
++        let events = run(&mut connection, Some(Duration::from_millis(60)));
++        assert_eq!(sent(&events), [String::from_utf8_lossy(PLAIN_OK)]);
++        assert_eq!(timers(&events), [Some(DRAIN_TIMEOUT)]);
++        // The body's end is read, but nothing tells the caller to close:
++        // the driver holds the socket until its idle timeout.
++        connection.receive(&http::chunk(b""));
++        assert_eq!(run(&mut connection, None), [Event::SetTimer(None)]);
++        connection.receive_eof();
++        assert_eq!(run(&mut connection, None), []);
++
++        // With a `Content-Length` the body has ended, and it closes.
++        let (mut connection, _) = accepted_with(config(""), None);
++        connection.receive(&whole_upload(None));
++        assert_eq!(
++            run(&mut connection, None)[1..],
++            [
++                Event::CreateFile(RelPath::parse("./a.txt").unwrap()),
++                Event::Data(b"hello".to_vec()),
++                Event::EndFile,
++                Event::UploadComplete,
++                Event::Transmit(PLAIN_OK.to_vec()),
++                Event::Close
++            ]
++        );
++    }
++
++    #[test]
++    fn close_after_drain_closes_once_the_body_has_ended() {
++        let (mut connection, _) = accepted_with(config("close_after_drain"), None);
++        connection.receive(&upload_without_last_chunk(None));
++        let events = run(&mut connection, None);
++        assert_eq!(sent(&events), [String::from_utf8_lossy(PLAIN_OK)]);
++        assert!(!events.contains(&Event::Close));
++        connection.receive(&http::chunk(b""));
++        assert_eq!(run(&mut connection, None), [Event::SetTimer(None), Event::Close]);
++        // Once only.
++        connection.receive_eof();
++        assert_eq!(run(&mut connection, None), []);
++    }
++
++    #[test]
++    fn quirks_leave_the_current_form_alone_unless_told() {
++        let (mut connection, ask_response) = accepted_with(config(EVERY_QUIRK), Some(ID));
++        assert!(!connection.quirks_active());
++        assert_eq!(ask_response_keys(&ask_response), ["ReceiverComputerName", "ReceiverModelName"]);
++        assert!(!String::from_utf8_lossy(&ask_response).contains("Connection:"));
++        connection.receive(&whole_upload(Some(ID)));
++        let events = run(&mut connection, Some(Duration::from_millis(60)));
++        assert_eq!(sent(&events), [String::from_utf8_lossy(PLAIN_OK)]);
++        assert_eq!(events.last(), Some(&Event::Close));
++        assert!(timers(&events).is_empty());
++
++        // `all_forms` widens them.
++        let (connection, _) = accepted_with(config("all_forms,upload_response_plist"), Some(ID));
++        assert!(connection.quirks_active());
++    }
++
++    #[test]
++    fn ask_response_quirks_add_fields_and_keep_alive() {
++        let (_, plain) = accepted_with(config("upload_response_plist"), None);
++        assert_eq!(ask_response_keys(&plain), ["ReceiverComputerName", "ReceiverModelName"]);
++
++        let (_, response) = accepted_with(config("ask_response_extra_fields"), None);
++        assert_eq!(
++            ask_response_keys(&response),
++            [
++                "ReceiverComputerName",
++                "ReceiverMediaCapabilities",
++                "ReceiverModelName",
++                "SupportsContactExchange"
++            ]
++        );
++        assert!(!String::from_utf8_lossy(&response).contains("Connection:"));
++
++        let (_, response) = accepted_with(config("ask_response_connection_keepalive"), None);
++        assert!(String::from_utf8_lossy(&response).contains("\r\nConnection: keep-alive\r\n"));
++        assert_eq!(ask_response_keys(&response), ["ReceiverComputerName", "ReceiverModelName"]);
++    }
++
++    #[test]
++    fn keepalive_upload_response_lets_the_sender_close() {
++        let (mut connection, _) = accepted_with(config("keepalive_upload_response"), None);
++        connection.receive(&whole_upload(None));
++        let events = run(&mut connection, None);
++        assert_eq!(sent(&events), ["HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"]);
++        assert_eq!(timers(&events), [Some(KEEPALIVE_LINGER)]);
++        assert!(!events.contains(&Event::Close));
++        // Whatever else the sender says is ignored, not answered.
++        connection.receive(b"POST /Ask HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
++        assert_eq!(run(&mut connection, None), []);
++        connection.receive_eof();
++        assert_eq!(run(&mut connection, None), [Event::SetTimer(None), Event::Close]);
++
++        // A sender that never closes is closed on after the linger time,
++        // also when the body's end came after the response.
++        let (mut connection, _) = accepted_with(config("keepalive_upload_response"), None);
++        connection.receive(&upload_without_last_chunk(None));
++        let events = run(&mut connection, None);
++        assert_eq!(timers(&events), [Some(DRAIN_TIMEOUT)]);
++        connection.receive(&http::chunk(b""));
++        assert_eq!(run(&mut connection, None), [Event::SetTimer(Some(KEEPALIVE_LINGER))]);
++        connection.timeout();
++        assert_eq!(run(&mut connection, None), [Event::Close]);
++    }
++
++    #[test]
++    fn upload_response_plist_sends_an_empty_dictionary() {
++        let (mut connection, _) = accepted_with(config("upload_response_plist"), None);
++        connection.receive(&whole_upload(None));
++        let events = run(&mut connection, None);
++        let Some(Event::Transmit(response)) = events.iter().find(|e| matches!(e, Event::Transmit(_)))
++        else {
++            panic!("no response")
++        };
++        assert!(response.starts_with(
++            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\nContent-Length: "
++        ));
++        assert_eq!(ask_response_keys(response), Vec::<String>::new());
++        assert_eq!(events.last(), Some(&Event::Close));
++    }
++
++    // spec: UP-11
++    #[test]
++    fn upload_wait_body_end_answers_at_the_last_chunk_or_the_timeout() {
++        let quirk = "upload_wait_body_end=700";
++        let (mut connection, _) = accepted_with(config(quirk), None);
++        connection.receive(&upload_without_last_chunk(None));
++        let events = run(&mut connection, None);
++        assert!(events.contains(&Event::UploadComplete));
++        assert_eq!(sent(&events), Vec::<String>::new());
++        assert_eq!(timers(&events), [Some(Duration::from_millis(700))]);
++        connection.receive(&http::chunk(b""));
++        let events = run(&mut connection, None);
++        assert_eq!(
++            events,
++            [Event::SetTimer(None), Event::Transmit(PLAIN_OK.to_vec()), Event::Close]
++        );
++
++        // A sender that holds its last chunk back is answered at the timeout
++        // and drained as usual.
++        let (mut connection, _) = accepted_with(config(quirk), None);
++        connection.receive(&upload_without_last_chunk(None));
++        run(&mut connection, None);
++        connection.timeout();
++        let events = run(&mut connection, None);
++        assert_eq!(
++            events,
++            [Event::Transmit(PLAIN_OK.to_vec()), Event::SetTimer(Some(DRAIN_TIMEOUT))]
++        );
++
++        // A body that had already ended isn't waited for.
++        let (mut connection, _) = accepted_with(config(quirk), None);
++        connection.receive(&whole_upload(None));
++        let events = run(&mut connection, None);
++        assert_eq!(sent(&events), [String::from_utf8_lossy(PLAIN_OK)]);
++        assert!(timers(&events).is_empty());
++    }
++
++    #[test]
++    fn delay_upload_response_holds_the_answer_after_saving() {
++        let (mut connection, _) = accepted_with(config("delay_upload_response_ms=300"), None);
++        connection.receive(&whole_upload(None));
++        let events = run(&mut connection, Some(Duration::from_secs(9)));
++        // Saved at once, answered later.
++        assert!(events.contains(&Event::UploadComplete));
++        assert_eq!(sent(&events), Vec::<String>::new());
++        assert_eq!(timers(&events), [Some(Duration::from_millis(300))]);
++        assert_eq!(run(&mut connection, None), []);
++        connection.timeout();
++        assert_eq!(
++            run(&mut connection, None),
++            [Event::Transmit(PLAIN_OK.to_vec()), Event::Close]
++        );
++    }
++
++    #[test]
++    fn min_transfer_holds_only_a_quick_transfer() {
++        let quirk = "min_transfer_ms=1500";
++        // 60 ms after the accept: held for the rest.
++        let (mut connection, _) = accepted_with(config(quirk), None);
++        connection.receive(&whole_upload(None));
++        let events = run(&mut connection, Some(Duration::from_millis(60)));
++        assert!(events.contains(&Event::UploadComplete));
++        assert_eq!(sent(&events), Vec::<String>::new());
++        assert_eq!(timers(&events), [Some(Duration::from_millis(1440))]);
++        connection.timeout();
++        assert_eq!(
++            run(&mut connection, None),
++            [Event::Transmit(PLAIN_OK.to_vec()), Event::Close]
++        );
++
++        // A sender that closes while held still gets its answer in time.
++        let (mut connection, _) = accepted_with(config(quirk), None);
++        connection.receive(&whole_upload(None));
++        run(&mut connection, Some(Duration::from_millis(60)));
++        connection.receive_eof();
++        assert_eq!(run(&mut connection, None), []);
++
++        // 7 s after the accept, or with no time known: answered at once.
++        for since in [Some(Duration::from_secs(7)), None] {
++            let (mut connection, _) = accepted_with(config(quirk), None);
++            connection.receive(&whole_upload(None));
++            let events = run(&mut connection, since);
++            assert_eq!(sent(&events), [String::from_utf8_lossy(PLAIN_OK)]);
++            assert!(timers(&events).is_empty());
++        }
++
++        // The longer of the two holds counts, after the body's end.
++        let (mut connection, _) = accepted_with(
++            config("min_transfer_ms=1500,delay_upload_response_ms=300,upload_wait_body_end=700"),
++            None,
++        );
++        connection.receive(&upload_without_last_chunk(None));
++        let events = run(&mut connection, Some(Duration::from_millis(1400)));
++        assert_eq!(timers(&events), [Some(Duration::from_millis(700))]);
++        connection.receive(&http::chunk(b""));
++        assert_eq!(
++            run(&mut connection, None),
++            [Event::SetTimer(Some(Duration::from_millis(300)))]
++        );
++        connection.timeout();
++        assert_eq!(
++            run(&mut connection, None),
++            [Event::Transmit(PLAIN_OK.to_vec()), Event::Close]
++        );
++    }
++
++    // spec: SEC-4
++    #[test]
++    fn the_upload_head_is_described_for_the_log() {
++        let (mut connection, _) = accepted_with(config(""), None);
++        assert_eq!(connection.upload_head(), None);
++        connection.receive(
++            b"POST /Upload HTTP/1.1\r\nUser-Agent: AirDrop/1.0\r\nContent-Type: application/x-cpio\r\n\
++              Expect: 100-continue\r\nSenderPushToken: secret\r\nTransfer-Encoding: chunked\r\n\r\n",
++        );
++        drain(&mut connection);
++        assert_eq!(
++            connection.upload_head(),
++            Some(
++                "Content-Length absent, Transfer-Encoding \"chunked\", Content-Type \
++                 \"application/x-cpio\", Expect \"100-continue\", TransferID absent, \
++                 other headers [User-Agent, SenderPushToken]"
++            )
++        );
++        assert_eq!(connection.upload_body_ended(), None);
++
++        let (mut connection, _) = accepted_with(config(""), Some(ID));
++        let body = archive();
++        let length = body.len().to_string();
++        connection.receive(&http::post_head(
++            "/Upload",
++            &[("TransferID", ID), ("Content-Type", "application/x-cpio"), ("Content-Length", &length)],
++        ));
++        connection.receive(&body);
++        // Up to the point where the driver would save the upload.
++        let mut ended = None;
++        while let Some(event) = connection.poll() {
++            if event == Event::UploadComplete {
++                ended = connection.upload_body_ended();
++            }
++        }
++        assert_eq!(ended, Some(true));
++        assert!(connection.upload_head().unwrap().starts_with(&format!(
++            "Content-Length \"{length}\", Transfer-Encoding absent, Content-Type \
++             \"application/x-cpio\", Expect absent, TransferID \"{ID}\""
++        )));
++    }
++
+     // spec: ASK-5
+     #[test]
+     fn wrapped_photos_reach_the_confirmation_prompt() {

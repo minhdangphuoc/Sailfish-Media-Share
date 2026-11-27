@@ -1,0 +1,323 @@
+Apply after 0019. Userspace-only; host checked, limited Fixed-mode phone trial.
+Connected Discover succeeded; full60s coexistence and auto standalone gates pending.
+Opt-in auto selects Fixed when associated, Standalone otherwise, pinned per session.
+Default Fixed and explicit roles preserved. Optional acquired-link managed_monitor
+reports backend monitor ownership; older dictionaries default false, bad types fail.
+Automatic connected sessions end on association loss/channel change; no silent retune
+or disconnect, no kernel change or live handover. Deploy matching daemon/add-on.
+
+--- a/crates/owly-radio/src/config.rs
++++ b/crates/owly-radio/src/config.rs
+@@ -78,14 +78,25 @@
+     Fixed,
+     Shared,
+     Standalone,
++    Auto,
+ }
+ 
+ impl MediatekPresence {
++    /// Choose once per session; a later association change ends that session.
++    pub fn resolve(self, associated: bool) -> Self {
++        match self {
++            Self::Auto if associated => Self::Fixed,
++            Self::Auto => Self::Standalone,
++            other => other,
++        }
++    }
++
+     pub fn as_str(self) -> &'static str {
+         match self {
+             MediatekPresence::Fixed => "fixed",
+             MediatekPresence::Shared => "shared",
+             MediatekPresence::Standalone => "standalone",
++            MediatekPresence::Auto => "auto",
+         }
+     }
+ }
+@@ -125,15 +136,15 @@
+         }
+     }
+ 
+-    /// The MediaTek backend's presence: fixed unless radio.toml says
+-    /// `presence = "shared"`.
++    /// MediaTek presence; Fixed remains the default, Auto resolves per session.
+     pub fn mediatek_presence(&self) -> Result<MediatekPresence, String> {
+         match self.presence.as_deref() {
+             None | Some("fixed") => Ok(MediatekPresence::Fixed),
+             Some("shared") => Ok(MediatekPresence::Shared),
+             Some("standalone") => Ok(MediatekPresence::Standalone),
++            Some("auto") => Ok(MediatekPresence::Auto),
+             Some(p) => Err(format!(
+-                "{CONFIG}: presence is \"fixed\", \"shared\" or \"standalone\", not {p:?}"
++                "{CONFIG}: presence is \"fixed\", \"shared\", \"standalone\" or \"auto\", not {p:?}"
+             )),
+         }
+     }
+@@ -243,6 +254,20 @@
+     }
+ 
+     #[test]
++    fn auto_presence_resolves_from_association_without_changing_explicit_modes() {
++        let config: Config = toml::from_str("backend = \"mediatek\"\npresence = \"auto\"\n").unwrap();
++        let auto = config.mediatek_presence().unwrap();
++        assert_eq!(auto, MediatekPresence::Auto);
++        assert_eq!(auto.resolve(true), MediatekPresence::Fixed);
++        assert_eq!(auto.resolve(false), MediatekPresence::Standalone);
++        for mode in [MediatekPresence::Fixed, MediatekPresence::Shared, MediatekPresence::Standalone] {
++            assert_eq!(mode.resolve(true), mode);
++            assert_eq!(mode.resolve(false), mode);
++        }
++        assert_eq!(Config::default().mediatek_presence(), Ok(MediatekPresence::Fixed));
++    }
++
++    #[test]
+     fn mediatek_presence_defaults_to_fixed_and_is_checked() {
+         let with = |p: Option<&str>| Config {
+             presence: p.map(Into::into),
+--- a/crates/owly-radio/src/fake.rs
++++ b/crates/owly-radio/src/fake.rs
+@@ -149,6 +149,7 @@
+             mac: MAC,
+             addr: MAC.link_local(),
+             announce: Some(Announce::SHARED),
++            managed_monitor: false,
+             peers,
+             state,
+         })
+--- a/crates/owly-radio/src/injection/mod.rs
++++ b/crates/owly-radio/src/injection/mod.rs
+@@ -278,6 +278,7 @@
+             mac,
+             addr: mac.link_local(),
+             announce: Some(announce),
++            managed_monitor: false,
+             peers,
+             state,
+         })
+--- a/crates/owly-radio/src/mediatek.rs
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -449,10 +449,11 @@
+         let presence = cfg
+             .mediatek_presence()
+             .map_err(|e| Error::no_radio(format!("Owly's radio settings can't be read: {e}")))?;
++        let automatic = presence == MediatekPresence::Auto;
+         let (peers_tx, peers) = watch::channel(Vec::new());
+         let (state_tx, state) = watch::channel(LinkState::Up);
+         let (stop, mut stopped) = watch::channel(false);
+-        let (node, mac, channel) = {
++        let (node, mac, channel, presence) = {
+             let station = station.clone();
+             tokio::task::spawn_blocking(move || start_node(&station, &cfg, presence, peers_tx))
+                 .await
+@@ -487,7 +488,7 @@
+                         }
+                         let actual = tokio::task::spawn_blocking(move || station_frequency(&System, &station))
+                             .await.ok().flatten();
+-                        if actual.is_some() && actual != expected_freq {
++                        if association_changed(expected_freq, actual, automatic) {
+                             state_tx.send_replace(LinkState::Lost(format!(
+                                 "Wi-Fi channel changed during {presence} mode; restart the AirDrop session.",
+                                 presence = presence.as_str(),
+@@ -521,8 +522,9 @@
+             index,
+             mac,
+             addr: mac.link_local(),
++            managed_monitor: presence == MediatekPresence::Standalone,
+             announce: Some(match presence {
+-                MediatekPresence::Fixed | MediatekPresence::Standalone => Announce::FIXED,
++                MediatekPresence::Fixed | MediatekPresence::Standalone | MediatekPresence::Auto => Announce::FIXED,
+                 MediatekPresence::Shared => Announce::SHARED,
+             }),
+             peers,
+@@ -556,6 +558,13 @@
+     })
+ }
+ 
++fn association_changed(expected: Option<u32>, actual: Option<u32>, automatic: bool) -> bool {
++    match actual {
++        Some(frequency) => Some(frequency) != expected,
++        None => automatic,
++    }
++}
++
+ fn connected_frequency(link: &str) -> Option<u32> {
+     if !link.lines().any(|l| l.trim().starts_with("Connected to ")) {
+         return None;
+@@ -596,7 +605,7 @@
+             "Fixed mode requires a connected, supported 2.4/5 GHz Wi-Fi channel.",
+         ))?;
+     match presence {
+-        MediatekPresence::Fixed | MediatekPresence::Standalone => Ok(RadioConstraints { channel, presence: Presence::Fixed }),
++        MediatekPresence::Fixed | MediatekPresence::Standalone | MediatekPresence::Auto => Ok(RadioConstraints { channel, presence: Presence::Fixed }),
+         // The node can share only slots the master announces, and Apple
+         // devices announce 6, 44 and 149: elsewhere no slot is ever shared.
+         MediatekPresence::Shared if airdrop_channel(channel.0) => {
+@@ -614,8 +623,9 @@
+     cfg: &RadioConfig,
+     presence: MediatekPresence,
+     peers: watch::Sender<Vec<owly_awdl::PeerInfo>>,
+-) -> Result<(Native, crate::radio::MacAddr, Channel), Error> {
++) -> Result<(Native, crate::radio::MacAddr, Channel, MediatekPresence), Error> {
+     let ops = System;
++    let presence = presence.resolve(station_frequency(&ops, station).is_some());
+     let standalone = presence == MediatekPresence::Standalone;
+     let radio = if standalone {
+         if station_frequency(&ops, station).is_some() {
+@@ -678,7 +688,7 @@
+             move || MediatekAir::open(&iface, rated, standalone.then_some((channel.0, mac))),
+             AWDL_IFACE, candidate, peers.clone(), rtnl,
+         ) {
+-            Ok(node) => return Ok((node, mac, channel)),
++            Ok(node) => return Ok((node, mac, channel, presence)),
+             Err(e) => {
+                 tracing::warn!("Channel {} startup failed: {e}", channel.0);
+                 last_error = Some(e);
+@@ -725,6 +735,7 @@
+     }
+     caps.hardware = true;
+     caps.status = Some(Status::Untested);
++    let frequency = station_frequency(&ops, station);
+     let presence = match RadioConfig::load(std::path::Path::new(CONFIG))
+         .and_then(|c| c.mediatek_presence())
+     {
+@@ -733,10 +744,10 @@
+             caps.missing.push(missing("backend", e));
+             MediatekPresence::Fixed
+         }
+-    };
++    }.resolve(frequency.is_some());
+     caps.presence = Some(presence.as_str());
+     caps.mode = Some(match presence {
+-        MediatekPresence::Fixed | MediatekPresence::Standalone => Mode::Fixed,
++        MediatekPresence::Fixed | MediatekPresence::Standalone | MediatekPresence::Auto => Mode::Fixed,
+         MediatekPresence::Shared => Mode::Shared,
+     });
+     if presence == MediatekPresence::Shared {
+@@ -754,7 +765,6 @@
+             format!("{ICS_DEVICE} is missing: the firmware's sniffer isn't there."),
+         ));
+     }
+-    let frequency = station_frequency(&ops, station);
+     caps.associated = Some(frequency.is_some());
+     if presence == MediatekPresence::Standalone {
+         match RadioConfig::load(std::path::Path::new(CONFIG)).map_err(Error::no_radio)
+@@ -788,6 +798,17 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn automatic_connected_session_ends_on_loss_or_channel_change() {
++        assert!(!association_changed(Some(5180), Some(5180), true));
++        assert!(association_changed(Some(5180), Some(5220), true));
++        assert!(association_changed(Some(5180), None, true));
++        // Preserve the explicit Fixed supervisor's handling of unknown frequency.
++        assert!(!association_changed(Some(5180), None, false));
++        assert!(association_changed(Some(5180), Some(5220), false));
++    }
++
+ 
+     #[test]
+     fn recovery_without_an_interface_needs_no_netlink_or_live_node() {
+--- a/crates/owly-radio/src/radio.rs
++++ b/crates/owly-radio/src/radio.rs
+@@ -51,6 +51,8 @@
+     /// The burst a receiver repeats its mDNS announcement in, when the radio
+     /// doesn't carry the records itself (MDNS-7).
+     pub announce: Option<Announce>,
++    /// The backend owns firmware monitor lifetime; clients must not toggle it.
++    pub managed_monitor: bool,
+     /// The valid AWDL peers.
+     pub peers: watch::Receiver<Vec<PeerInfo>>,
+     pub state: watch::Receiver<LinkState>,
+--- a/crates/owlyd/src/api.rs
++++ b/crates/owlyd/src/api.rs
+@@ -89,6 +89,7 @@
+     pub mac: String,
+     pub address: String,
+     pub announce: Option<Announce>,
++    pub managed_monitor: bool,
+ }
+ 
+ impl LinkInfo {
+@@ -104,6 +105,9 @@
+         put("index", Value::from(self.index));
+         put("mac", Value::from(self.mac.as_str()));
+         put("address", Value::from(self.address.as_str()));
++        if self.managed_monitor {
++            put("managed_monitor", Value::from(true));
++        }
+         if let Some(a) = self.announce {
+             put(
+                 "announce",
+@@ -133,6 +137,10 @@
+             mac: s("mac")?,
+             address: s("address")?,
+             announce,
++            managed_monitor: match d.get("managed_monitor") {
++                Some(value) => value.downcast_ref::<bool>().ok()?,
++                None => false,
++            },
+         })
+     }
+ }
+@@ -188,12 +196,20 @@
+             mac: "aa:bb:cc:dd:ee:01".into(),
+             address: "fe80::a8bb:ccff:fedd:ee01".into(),
+             announce: Some(Announce::FIXED),
++            managed_monitor: false,
+         };
+         assert_eq!(LinkInfo::from_dict(&link.to_dict()), Some(link.clone()));
+         let plain = LinkInfo {
+             announce: None,
+             ..link
+         };
+-        assert_eq!(LinkInfo::from_dict(&plain.to_dict()), Some(plain));
+-    }
+-}
++        assert_eq!(LinkInfo::from_dict(&plain.to_dict()), Some(plain.clone()));
++        let managed = LinkInfo { managed_monitor: true, ..plain };
++        let mut dict = managed.to_dict();
++        assert_eq!(LinkInfo::from_dict(&dict), Some(managed));
++        dict.remove("managed_monitor");
++        assert!(!LinkInfo::from_dict(&dict).unwrap().managed_monitor);
++        dict.insert("managed_monitor".into(), Value::from("invalid").try_to_owned().unwrap());
++        assert!(LinkInfo::from_dict(&dict).is_none());
++    }
++}
+--- a/crates/owlyd/src/service.rs
++++ b/crates/owlyd/src/service.rs
+@@ -528,6 +528,7 @@
+             mac: link.mac.to_string(),
+             address: link.addr.to_string(),
+             announce: link.announce,
++            managed_monitor: link.managed_monitor,
+         };
+         self.live = Some(Live {
+             id,
+--- a/docs/implementation.md
++++ b/docs/implementation.md
+@@ -43,3 +43,23 @@
+ 
+ - Fuzzing and robustness tools are never pointed at Apple devices we don't own. Current iOS and macOS `sharingd` hits a `fatalError` on an unknown HTTP path (HTTP-6), and has crashed on deeply nested XML plists and malformed HTTP framing. That takes down AirDrop, AirPlay, Handoff, Universal Clipboard and Continuity Camera on the target until `launchd` restarts it.
+ - [conformance.md](conformance.md) lists the conformance tests, and [open-questions.md](open-questions.md) what still needs a capture.
++
++
++## MediaTek automatic presence
++
++The explicit radio.toml setting `presence = "auto"` chooses Fixed on an
++associated station and Standalone otherwise. The default remains Fixed. Selection
++is made when the backend starts, not from the application's earlier Probe.
++The chosen mode is pinned to that session. Automatic Fixed ends on association
++loss or a channel change; Standalone uses the kernel lease's ownership checks.
++A subsequent session selects again. Auto never disconnects a router, changes
++regulatory settings or promises simultaneous channels. An unsupported connected
++channel fails instead of forcing standalone.
++
++The optional boolean `managed_monitor` in the acquired link dictionary reports
++that the backend owns firmware monitor lifetime. It is true for Standalone and
++omitted/false for Fixed; older dictionaries decode as false. A malformed value
++invalidates the link. Clients use the acquired value for that session instead
++of re-resolving configuration or association between acquire and monitor setup.
++This allows the Media Share add-on to enable/disable its legacy connected monitor
++only for Fixed, while owlyd owns the standalone monitor and lease together.

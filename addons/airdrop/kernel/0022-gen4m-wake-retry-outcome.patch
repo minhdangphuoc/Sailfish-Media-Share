@@ -1,0 +1,42 @@
+--- a/chips/common/cmm_asic_connac2x.c
++++ b/chips/common/cmm_asic_connac2x.c
+@@ -1214,7 +1214,7 @@
+ 	struct mt66xx_chip_info *prChipInfo;
+ 	uint32_t u4RegValue = 0;
+ #if IS_ENABLED(CFG_CHECK_DRVOWN_EINT)
+-	uint32_t u4Retry = 0;
++	uint32_t u4Retry = 0, u4EintFailures = 0, u4EintStatus = 0;
+ #endif
+ 
+ 	prChipInfo = prAdapter->chip_info;
+@@ -1268,8 +1268,8 @@
+ 		HAL_MCR_RD(prAdapter, 0x7c060B10, &u4RegValue);
+ 		if (((u4RegValue & BIT(0)) != 0)
+ 			&& ((u4RegValue & BIT(10)) != 0)) {
+-			DBGLOG(HAL, ERROR,
+-				"EINT trigger failed [0x%08x]\n", u4RegValue);
++			u4EintFailures++;
++			u4EintStatus = u4RegValue;
+ 			if (u4Retry == LP_OWN_EINT_CHECK_RETRY_CNT)
+ 				break;
+ 			u4Retry++;
+@@ -1284,6 +1284,19 @@
+ 		CONNAC2X_BN0_LPCTL_ADDR, &u4RegValue);
+ 	*pfgResult = (u4RegValue &
+ 			PCIE_LPCR_AP_HOST_OWNER_STATE_SYNC) == 0;
++#if IS_ENABLED(CFG_CHECK_DRVOWN_EINT)
++	/* Classify retries only after the existing ownership result is known. */
++	if (u4EintFailures) {
++		if (*pfgResult)
++			DBGLOG(HAL, INFO,
++				"EINT trigger recovered attempts=%u status=0x%08x owner=0x%08x\n",
++				u4EintFailures, u4EintStatus, u4RegValue);
++		else
++			DBGLOG(HAL, ERROR,
++				"EINT trigger failed [0x%08x] attempts=%u owner=0x%08x\n",
++				u4EintStatus, u4EintFailures, u4RegValue);
++	}
++#endif
+ }
+ 
+ void asicConnac2xProcessSoftwareInterrupt(

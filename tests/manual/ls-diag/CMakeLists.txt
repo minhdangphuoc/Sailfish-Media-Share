@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.10)
+project(ls-diag CXX)
+find_package(Qt5 REQUIRED COMPONENTS Core Network)
+add_executable(ls-diag main.cpp)
+target_link_libraries(ls-diag Qt5::Core Qt5::Network)

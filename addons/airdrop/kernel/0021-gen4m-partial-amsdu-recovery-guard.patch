@@ -1,0 +1,44 @@
+--- a/include/nic/que_mgt.h
++++ b/include/nic/que_mgt.h
+@@ -378,6 +378,7 @@
+ #if CFG_RX_PARTIAL_AMSDU
+ 	uint16_t u2LastPopOutSN;
+ 	uint16_t u2LastPopOutMsduCount;
++	uint8_t ucLastPopOutPayloadFormat;
+ 	uint16_t u2LastDropSN;
+ 	uint16_t u2LastDropMsduCount;
+ #endif /* CFG_RX_PARTIAL_AMSDU */
+--- a/nic/que_mgt.c
++++ b/nic/que_mgt.c
+@@ -4955,6 +4955,7 @@
+ 
+ 	prReorderQueParm->u2LastPopOutSN = 0xFFFF;
+ 	prReorderQueParm->u2LastPopOutMsduCount = 0;
++	prReorderQueParm->ucLastPopOutPayloadFormat = RX_PAYLOAD_FORMAT_MSDU;
+ 	prReorderQueParm->u2LastDropSN = 0xFFFF;
+ 	prReorderQueParm->u2LastDropMsduCount = 0;
+ }
+@@ -4988,6 +4989,7 @@
+ 		prReorderQueParm->u2LastPopOutMsduCount = 1;
+ 
+ 	prReorderQueParm->u2LastPopOutSN = prSwRfb->u2SSN;
++	prReorderQueParm->ucLastPopOutPayloadFormat = prSwRfb->ucPayloadFormat;
+ }
+ 
+ /**
+@@ -5005,6 +5007,15 @@
+ 	uint16_t u2SeqNo;
+ 
+ 	if (!prReorderQueParm || !prSwRfb)
++		return FALSE;
++
++	/* Only an unfinished aggregate can have a new continuation to recover. */
++	if ((prReorderQueParm->ucLastPopOutPayloadFormat !=
++		RX_PAYLOAD_FORMAT_FIRST_SUB_AMSDU &&
++	     prReorderQueParm->ucLastPopOutPayloadFormat !=
++		RX_PAYLOAD_FORMAT_MIDDLE_SUB_AMSDU) ||
++	    (prSwRfb->ucPayloadFormat != RX_PAYLOAD_FORMAT_MIDDLE_SUB_AMSDU &&
++	     prSwRfb->ucPayloadFormat != RX_PAYLOAD_FORMAT_LAST_SUB_AMSDU))
+ 		return FALSE;
+ 
+ 	u2SeqNo = prSwRfb->u2SSN;

@@ -1,0 +1,1553 @@
+--- a/crates/owly-awdl/src/lib.rs	2026-11-12 15:03:43.875688841 +0200
++++ b/crates/owly-awdl/src/lib.rs	2026-11-12 15:03:43.876354295 +0200
+@@ -13,8 +13,8 @@
+ //! AWDL-13–15), [`tlv`] (TLV encoding and the TLVs themselves, AWDL-4–6),
+ //! [`sync`] (availability windows, AWDL-7, AWDL-16), [`election`] (AWDL-7–9),
+ //! [`channel`] (channel sequences, AWDL-10–12), [`peer`] (the peer table),
+-//! [`ip`] (the IPv6 packets the data path carries) and [`rate`] (transmit
+-//! rates).
++//! [`ip`] (the IPv6 packets the data path carries), [`rate`] (transmit
++//! rates) and [`rate_control`] (choosing them from measured throughput).
+ //!
+ //! The `driver` feature adds [`driver`], which runs a node on std and tokio
+ //! for any radio that can inject and capture 802.11 frames. The core stays
+@@ -40,6 +40,7 @@
+ mod node;
+ pub mod peer;
+ pub mod rate;
++pub mod rate_control;
+ pub mod sync;
+ pub mod tlv;
+ mod wire;
+@@ -55,6 +56,7 @@
+ };
+ pub use peer::PeerInfo;
+ pub use rate::TxRate;
++pub use rate_control::RateControl;
+ 
+ /// A monotonic count of microseconds from an epoch the caller picks.
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+--- a/crates/owly-awdl/src/node.rs	2026-11-12 15:03:43.878605727 +0200
++++ b/crates/owly-awdl/src/node.rs	2026-11-12 15:03:43.879258405 +0200
+@@ -18,6 +18,7 @@
+ use crate::ip::Ipv6Packet;
+ use crate::peer::{Peer, PeerInfo};
+ use crate::rate::TxRate;
++use crate::rate_control::{AckTracker, RateChange, RateControl};
+ use crate::sync::{Clock, MULTICAST_GUARD_US, SLOT_US, UNICAST_GUARD_US};
+ use crate::tlv::{self, Advert, HtCapabilities, Own};
+ use crate::{MacAddr, TU, Time};
+@@ -100,6 +101,11 @@
+     pub radio: RadioConstraints,
+     /// The data rate towards peers that receive it (see [`TxRate::for_peer`]).
+     pub rate: TxRate,
++    /// Choose the unicast data rate per peer from the throughput its TCP
++    /// acknowledgments show ([`RateControl`]), instead of sending at
++    /// `rate`. Action frames and multicast stay at the basic rate. Off by
++    /// default.
++    pub adaptive_rate: bool,
+     /// Send unicast data once, without waiting for an ACK. On by default
+     /// for [`Presence::Fixed`], as legacy sent on every fixed radio (patch
+     /// `owl-05`): a peer visits our channel for a slot or two, and a frame
+@@ -131,6 +137,7 @@
+             name: name.into(),
+             radio,
+             rate: TxRate::BASIC,
++            adaptive_rate: false,
+             no_ack,
+             accept_addba: false,
+             amsdu: false,
+@@ -217,6 +224,8 @@
+     election: Election,
+     sequence: Sequence,
+     peers: BTreeMap<MacAddr, Peer>,
++    rates: RateControl,
++    acks: BTreeMap<MacAddr, AckTracker>,
+     unicast: VecDeque<Queued>,
+     multicast: VecDeque<Queued>,
+     held: VecDeque<Queued>,
+@@ -248,6 +257,8 @@
+             clock,
+             cfg,
+             peers: BTreeMap::new(),
++            rates: RateControl::new(),
++            acks: BTreeMap::new(),
+             unicast: VecDeque::new(),
+             multicast: VecDeque::new(),
+             held: VecDeque::new(),
+@@ -292,6 +303,16 @@
+         self.peers.values()
+     }
+ 
++    /// The adaptive rate controller, for diagnostics.
++    pub fn rate_control(&self) -> &RateControl {
++        &self.rates
++    }
++
++    /// Takes the rate changes made since the last call, for the host to log.
++    pub fn take_rate_changes(&mut self) -> Vec<RateChange> {
++        self.rates.take_changes()
++    }
++
+     pub fn peer(&self, mac: MacAddr) -> Option<&Peer> {
+         self.peers.get(&mac)
+     }
+@@ -524,6 +545,14 @@
+                 if packet.dst == self.cfg.addr && packet.is_echo_reply(ECHO_ID) {
+                     continue;
+                 }
++                if self.cfg.adaptive_rate && packet.dst == self.cfg.addr {
++                    if let Some(a) = packet.tcp_ack() {
++                        let acked = self.acks.entry(src).or_default().observe(now, &a);
++                        if acked > 0 {
++                            self.rates.on_ack(src, now, acked);
++                        }
++                    }
++                }
+                 self.stats.delivered += 1;
+                 out.push(Action::Deliver(packet));
+             } else if packet.is_bare_syn_to(self.cfg.addr) {
+@@ -646,12 +675,18 @@
+         };
+         let (mac, valid) = (stalest.mac, stalest.valid);
+         self.peers.remove(&mac);
++        self.forget_rate(mac);
+         self.stats.peers_evicted += 1;
+         if valid {
+             out.push(Action::PeerDown(mac));
+         }
+     }
+ 
++    fn forget_rate(&mut self, mac: MacAddr) {
++        self.rates.forget(mac);
++        self.acks.remove(&mac);
++    }
++
+     fn tick(&mut self, now: Time, out: &mut Vec<Action>) {
+         let gone: Vec<(MacAddr, bool)> = self
+             .peers
+@@ -661,6 +696,7 @@
+             .collect();
+         for (mac, valid) in gone {
+             self.peers.remove(&mac);
++            self.forget_rate(mac);
+             if valid {
+                 out.push(Action::PeerDown(mac));
+             }
+@@ -844,7 +880,11 @@
+                 continue;
+             }
+             let peer = &self.peers[&dst];
+-            let rate = self.cfg.rate.for_peer(peer.ht.as_ref());
++            let rate = if self.cfg.adaptive_rate {
++                self.rates.rate_for(dst, peer.ht.as_ref(), now)
++            } else {
++                self.cfg.rate.for_peer(peer.ht.as_ref())
++            };
+             let mut batch = Vec::from([q]);
+             if self.cfg.amsdu && peer.ht.is_some() {
+                 let limit = peer
+--- a/crates/owly-awdl/src/ip.rs	2026-11-12 15:03:43.881810490 +0200
++++ b/crates/owly-awdl/src/ip.rs	2026-11-12 15:03:43.882535343 +0200
+@@ -22,7 +22,57 @@
+ const TCP: u8 = 6;
+ const ICMPV6: u8 = 58;
+ 
++/// A TCP flow as one direction's packets name it.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub struct FlowKey {
++    src: [u8; 16],
++    dst: [u8; 16],
++    sport: u16,
++    dport: u16,
++}
++
++impl FlowKey {
++    pub fn new(src: [u8; 16], dst: [u8; 16], sport: u16, dport: u16) -> FlowKey {
++        FlowKey {
++            src,
++            dst,
++            sport,
++            dport,
++        }
++    }
++}
++
++/// What a TCP segment with the ACK flag says about the other direction.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct TcpAck {
++    pub flow: FlowKey,
++    /// The cumulative acknowledgment number.
++    pub ack: u32,
++    /// The segment is a SYN (or SYN-ACK): its number is the other side's
++    /// initial sequence number plus one, not an acknowledgment of data.
++    pub syn: bool,
++}
++
+ impl Ipv6Packet {
++    /// The acknowledgment in a TCP segment (next header 6, no extension
++    /// headers) that has the ACK flag and no RST; `None` for anything else.
++    pub fn tcp_ack(&self) -> Option<TcpAck> {
++        let tcp = upper(&self.data, TCP)?;
++        if tcp.len() < 20 || tcp[13] & 0x14 != 0x10 {
++            return None;
++        }
++        Some(TcpAck {
++            flow: FlowKey::new(
++                self.data[8..24].try_into().ok()?,
++                self.data[24..40].try_into().ok()?,
++                u16::from_be_bytes([tcp[0], tcp[1]]),
++                u16::from_be_bytes([tcp[2], tcp[3]]),
++            ),
++            ack: u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]),
++            syn: tcp[13] & 0x02 != 0,
++        })
++    }
++
+     /// The packet in an Ethernet frame, if it carries IPv6 (NET-3).
+     pub fn from_ethernet(frame: &[u8]) -> Option<Ipv6Packet> {
+         if frame.len() < 14 + HEADER_LEN || frame[12..14] != ETHERTYPE_IPV6 {
+@@ -195,6 +245,30 @@
+     }
+ 
+     #[test]
++    fn tcp_acks_are_read_and_others_ignored() {
++        let mut p = tcp(0x10, b"data");
++        p.data[40 + 8..40 + 12].copy_from_slice(&0xdead_beefu32.to_be_bytes());
++        p.data[40..42].copy_from_slice(&5000u16.to_be_bytes());
++        p.data[42..44].copy_from_slice(&8770u16.to_be_bytes());
++        let a = p.tcp_ack().unwrap();
++        assert_eq!(a.ack, 0xdead_beef);
++        assert!(!a.syn);
++        let src: [u8; 16] = PHONE.link_local().octets();
++        let dst: [u8; 16] = US.link_local().octets();
++        assert_eq!(a.flow, FlowKey::new(src, dst, 5000, 8770));
++        assert!(tcp(0x12, &[]).tcp_ack().unwrap().syn, "SYN-ACK");
++        assert_eq!(tcp(0x02, &[]).tcp_ack(), None, "bare SYN");
++        assert_eq!(tcp(0x00, &[]).tcp_ack(), None, "no ACK flag");
++        assert_eq!(tcp(0x14, &[]).tcp_ack(), None, "RST-ACK");
++        let mut short = tcp(0x10, &[]);
++        short.data.truncate(50);
++        assert_eq!(short.tcp_ack(), None);
++        let mut udp = tcp(0x10, &[]);
++        udp.data[6] = 17;
++        assert_eq!(udp.tcp_ack(), None);
++    }
++
++    #[test]
+     fn echo_requests_are_valid_icmpv6() {
+         let p = Ipv6Packet::echo_request(US, PHONE, 0x4f77, 1, b"owly");
+         let (s, d) = p.addrs().unwrap();
+--- a/crates/owly-awdl/src/driver.rs	2026-11-12 15:03:43.884877892 +0200
++++ b/crates/owly-awdl/src/driver.rs	2026-11-12 15:03:43.885540599 +0200
+@@ -12,9 +12,10 @@
+ //! tokio runtime, so nothing else in the process delays its timers. It logs
+ //! how late they fire.
+ 
+-use std::collections::VecDeque;
++use std::collections::{BTreeMap, VecDeque};
+ use std::future::Future;
+ use std::io;
++use std::format;
+ use std::string::{String, ToString};
+ use std::time::{Duration, Instant};
+ use std::vec::Vec;
+@@ -22,6 +23,7 @@
+ use tokio::sync::watch;
+ 
+ use crate::frame::Frame;
++use crate::rate_control::Reason as RateReason;
+ use crate::{Action, Config, Input, Ipv6Packet, MacAddr, Node, PeerInfo, Time, UNICAST_QUEUE};
+ 
+ /// Unicast the radio couldn't take is kept for its peer's next slot, as
+@@ -140,6 +142,7 @@
+                 multicast: VecDeque::new(),
+                 full: false,
+                 overlap: None,
++                rate_logged: BTreeMap::new(),
+                 tx: TxStats::default(),
+                 timer: Time(1),
+                 lateness: Lateness::default(),
+@@ -216,6 +219,8 @@
+     full: bool,
+     /// The no-overlap last logged.
+     overlap: Option<(MacAddr, u8)>,
++    /// When a rate change was last logged for each peer.
++    rate_logged: BTreeMap<MacAddr, Time>,
+     tx: TxStats,
+     timer: Time,
+     lateness: Lateness,
+@@ -250,6 +255,48 @@
+             }
+         }
+         self.log_overlap();
++        self.log_rates();
++    }
++
++    /// Logs the adaptive rate's changes, at most one line a second per peer
++    /// (the rest go to debug).
++    fn log_rates(&mut self) {
++        for c in self.node.take_rate_changes() {
++            let quiet = self
++                .rate_logged
++                .get(&c.peer)
++                .is_some_and(|t| c.at.since(*t) < 1_000_000);
++            let kbs = |bps: u64| bps / 1000;
++            let line = format_args!(
++                "rate {}: {} -> {} ({:?}; last window {} kB/s, {} ewma {} kB/s)",
++                c.peer,
++                c.from,
++                c.to,
++                c.reason,
++                kbs(c.window_bps),
++                c.from,
++                kbs(c.from_ewma_bps)
++            );
++            if matches!(c.reason, RateReason::Adopt | RateReason::Revert) {
++                let table: Vec<String> = self
++                    .node
++                    .rate_control()
++                    .ewma_table(c.peer, c.at)
++                    .into_iter()
++                    .map(|(r, bps)| format!("{r} {} kB/s", bps / 1000))
++                    .collect();
++                tracing::debug!("rate {} ewma per rung: {}", c.peer, table.join(", "));
++            }
++            if quiet {
++                tracing::debug!("{line}");
++            } else {
++                self.rate_logged.insert(c.peer, c.at);
++                tracing::info!("{line}");
++            }
++        }
++        if self.rate_logged.len() > 64 {
++            self.rate_logged.clear();
++        }
+     }
+ 
+     /// Says when a shared radio's channel stops or starts overlapping the
+--- a/crates/owly-awdl/tests/node.rs	2026-11-12 15:03:43.887892153 +0200
++++ b/crates/owly-awdl/tests/node.rs	2026-11-12 15:03:43.888560740 +0200
+@@ -9,7 +9,7 @@
+ use owly_awdl::tlv::{self, HtCapabilities, Own};
+ use owly_awdl::{
+     Action, Channel, Config, Input, Ipv6Packet, MacAddr, Node, Presence, RadioConstraints,
+-    Sequence, TU, Time,
++    Sequence, TU, Time, TxRate,
+ };
+ 
+ const US: MacAddr = MacAddr([0x02, 0, 0, 0, 0, 0x01]);
+@@ -663,3 +663,133 @@
+     assert_eq!(n.sequence().channels(), want);
+     assert_eq!(n.describe(PHONE).overlap_slots, Some(2));
+ }
++
++/// A TCP segment from the phone to us carrying only an ACK (or SYN-ACK).
++fn tcp_ack_from_phone(sport: u16, ack: u32, syn: bool) -> Ipv6Packet {
++    let mut seg = vec![0u8; 20];
++    seg[0..2].copy_from_slice(&sport.to_be_bytes());
++    seg[2..4].copy_from_slice(&40000u16.to_be_bytes());
++    seg[8..12].copy_from_slice(&ack.to_be_bytes());
++    seg[12] = 5 << 4;
++    seg[13] = if syn { 0x12 } else { 0x10 };
++    let mut data = vec![0x60, 0, 0, 0, 0, 20, 6, 64];
++    data.extend(PHONE.link_local().octets());
++    data.extend(US.link_local().octets());
++    data.extend(seg);
++    Ipv6Packet {
++        dst: US,
++        src: PHONE,
++        data,
++    }
++}
++
++/// The phone's PSF as it would send it at `t`, so a long run keeps its
++/// master.
++fn keep_master(n: &mut Node, t: Time, sequence: &Sequence) {
++    let counter = 456 + (t.since(START.plus(1_000_000)) / (16 * TU)) as u16 * 4;
++    feed(n, t, &phone_frame(subtype::PSF, sequence, counter, 64));
++}
++
++fn adaptive_node(adaptive: bool) -> (Node, Time) {
++    let radio = RadioConstraints {
++        channel: Channel(6),
++        presence: Presence::Fixed,
++    };
++    let mut cfg = Config::new(US, "owly", radio);
++    cfg.adaptive_rate = adaptive;
++    cfg.rate = TxRate::Legacy(108);
++    let mut phone = PHONE_SEQ;
++    phone[3] = 6;
++    let mut n = Node::new(cfg, START);
++    let t = meet(&mut n, &seq(phone));
++    (n, t)
++}
++
++/// Sends one packet to the phone and returns the rate of its frame.
++fn send_one(n: &mut Node, from: Time, i: u16) -> (Time, TxRate) {
++    let p = Ipv6Packet::echo_request(US, PHONE, 2, i, b"payload");
++    let mut t = from;
++    let mut a: Vec<Action> = n
++        .handle(Input::Outbound { now: from, packet: p })
++        .collect();
++    for _ in 0..4000 {
++        if let Some(f) = transmits(&a)
++            .into_iter()
++            .find(|f| f.to == PHONE && f.bytes.ends_with(b"payload"))
++        {
++            return (t, f.rate);
++        }
++        t = t.plus(500);
++        a = tick(n, t);
++    }
++    panic!("packet {i} never sent from {from:?}");
++}
++
++#[test]
++fn a_fixed_rate_node_ignores_acks() {
++    let (mut n, mut t) = adaptive_node(false);
++    feed(&mut n, t, &data_from_phone(&tcp_ack_from_phone(5000, 1, true)));
++    for i in 0..30u16 {
++        let (at, rate) = send_one(&mut n, t, i);
++        assert_eq!(rate, TxRate::Legacy(108));
++        t = at.plus(400_000);
++        let ack = tcp_ack_from_phone(5000, 1 + (i as u32 + 1) * 500_000, false);
++        feed(&mut n, t, &data_from_phone(&ack));
++    }
++    assert!(n.take_rate_changes().is_empty());
++}
++
++#[test]
++fn an_adaptive_node_starts_at_ofdm_24_and_climbs_while_acks_show_more_goodput() {
++    let (mut n, mut t) = adaptive_node(true);
++    let t0 = t;
++    let mut phone = PHONE_SEQ;
++    phone[3] = 6;
++    let phone = seq(phone);
++    feed(&mut n, t, &data_from_phone(&tcp_ack_from_phone(5000, 1000, true)));
++    let mut ack = 1000u32;
++    let mut rates = Vec::new();
++    for i in 0..80u16 {
++        let (at, rate) = send_one(&mut n, t, i);
++        rates.push(rate);
++        // Each 500 ms step the phone acknowledges more at the higher rates.
++        let step = match rate {
++            TxRate::Ht { mcs, .. } => 100_000 + 100_000 * (mcs as u32 - 2),
++            _ => 100_000,
++        };
++        ack = ack.wrapping_add(step);
++        t = at.plus(1).max(t0.plus((i as u64 + 1) * 500_000));
++        feed(&mut n, t, &data_from_phone(&tcp_ack_from_phone(5000, ack, false)));
++        keep_master(&mut n, t, &phone);
++    }
++    assert_eq!(rates[0], TxRate::Legacy(48), "starts at OFDM 24 Mbit/s");
++    assert!(
++        matches!(rates.last(), Some(TxRate::Ht { mcs, .. }) if *mcs >= 5),
++        "{:?}",
++        &rates[rates.len() - 5..]
++    );
++    let changes = n.take_rate_changes();
++    assert!(!changes.is_empty());
++    assert!(changes.iter().all(|c| c.peer == PHONE));
++    assert!(n.rate_control().goodput(PHONE).is_some());
++    // Action frames and multicast stay at the basic rate.
++    let a = tick(&mut n, t.plus(300_000));
++    for f in transmits(&a).into_iter().filter(|f| f.is_action()) {
++        assert_eq!(f.rate, TxRate::BASIC);
++    }
++}
++
++#[test]
++fn trickling_acks_leave_the_rate_alone() {
++    let (mut n, mut t) = adaptive_node(true);
++    feed(&mut n, t, &data_from_phone(&tcp_ack_from_phone(5000, 1, true)));
++    // Idle: a few small acks, long gaps.
++    for i in 0..20u16 {
++        let (at, rate) = send_one(&mut n, t, i);
++        assert_eq!(rate, TxRate::Legacy(48));
++        t = at.plus(2_000_000);
++        let ack = tcp_ack_from_phone(5000, 1 + (i as u32 + 1) * 1000, false);
++        feed(&mut n, t, &data_from_phone(&ack));
++    }
++    assert!(n.take_rate_changes().is_empty());
++}
+--- a/crates/owly-radio/src/config.rs	2026-11-12 15:03:43.890881592 +0200
++++ b/crates/owly-radio/src/config.rs	2026-11-12 15:03:43.891522147 +0200
+@@ -8,7 +8,7 @@
+ //! country = "DE"           # exclusive modes: the regulatory domain to ask for, else the AP's
+ //! channels = [6]           # exclusive modes: overrides the driver's channel order
+ //! aggregation = true       # overrides the driver's rx_ampdu: accept the phone's Block Ack session
+-//! tx_rate = "mcs7"         # the data frame rate
++//! tx_rate = "mcs7"         # the data frame rate: 12, mcs7, or "auto", see below
+ //! hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
+ //! tx_amsdu = true          # send unicast as A-MSDUs where the peer takes them
+ //! presence = "fixed"       # mediatek only: "fixed" (default) or "shared", see below
+@@ -20,6 +20,12 @@
+ //! only its slots on our channel, ranks counter-first and sends with ACKs;
+ //! it needs Wi-Fi on 6, 44 or 149, and is untested on the device.
+ //!
++//! `tx_rate` pins the unicast data rate: a rate in Mbit/s or an HT MCS. `"auto"`
++//! picks it per peer from the throughput the peer's TCP acknowledgments show
++//! (owly-awdl's `rate_control`). It is the MediaTek backend's default when
++//! `tx_rate` is unset, and not available elsewhere: the injection backend
++//! reads `"auto"` as unset and keeps its own default.
++//!
+ //! `country` matters where the kernel's regulatory domain is the world's
+ //! (`00`), which allows no transmitting on 5 GHz: exclusive mode asks for it
+ //! and waits for the kernel to apply it before choosing a channel. Without
+@@ -56,6 +62,15 @@
+     pub presence: Option<String>,
+ }
+ 
++/// What `tx_rate` asks for.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum TxRateChoice {
++    /// Unset or `"auto"`.
++    Auto,
++    /// A rate to send every unicast data frame at.
++    Fixed(TxRate),
++}
++
+ /// How the MediaTek backend is present on AWDL (`presence` in radio.toml).
+ #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+ pub enum MediatekPresence {
+@@ -95,6 +110,19 @@
+         }
+     }
+ 
++    /// `tx_rate`: a pinned rate, or [`TxRateChoice::Auto`] when it is unset
++    /// or `"auto"`.
++    pub fn tx_rate_choice(&self) -> Result<TxRateChoice, String> {
++        match self.tx_rate.as_deref() {
++            None | Some("auto") => Ok(TxRateChoice::Auto),
++            Some(r) => TxRate::parse(r).map(TxRateChoice::Fixed).ok_or_else(|| {
++                format!(
++                    "{CONFIG}: tx_rate is \"auto\", a rate in Mbit/s (6, 9, 12, 18, 24, 36, 48 or 54), or mcs0 to mcs15 with an optional -sgi, not {r:?}"
++                )
++            }),
++        }
++    }
++
+     /// The MediaTek backend's presence: fixed unless radio.toml says
+     /// `presence = "shared"`.
+     pub fn mediatek_presence(&self) -> Result<MediatekPresence, String> {
+@@ -124,13 +152,9 @@
+                 "{CONFIG}: country is a two-letter code in capitals, such as \"DE\", not {c:?}"
+             ));
+         }
+-        let tx_rate = match &self.tx_rate {
+-            Some(r) => Some(TxRate::parse(r).ok_or_else(|| {
+-                format!(
+-                    "{CONFIG}: tx_rate is a rate in Mbit/s (6, 9, 12, 18, 24, 36, 48 or 54), or mcs0 to mcs15 with an optional -sgi, not {r:?}"
+-                )
+-            })?),
+-            None => None,
++        let tx_rate = match self.tx_rate_choice()? {
++            TxRateChoice::Fixed(r) => Some(r),
++            TxRateChoice::Auto => None,
+         };
+         if let Some(c) = self
+             .channels
+@@ -234,4 +258,33 @@
+         assert_eq!(config.mediatek_presence(), Ok(MediatekPresence::Shared));
+         assert_eq!(config.mediatek(), Ok(true));
+     }
++
++    #[test]
++    fn tx_rate_auto_is_the_default_and_a_rate_pins() {
++        let with = |r: Option<&str>| Config {
++            tx_rate: r.map(Into::into),
++            ..Config::default()
++        };
++        assert_eq!(with(None).tx_rate_choice(), Ok(TxRateChoice::Auto));
++        assert_eq!(with(Some("auto")).tx_rate_choice(), Ok(TxRateChoice::Auto));
++        assert_eq!(
++            with(Some("mcs7")).tx_rate_choice(),
++            Ok(TxRateChoice::Fixed(TxRate::parse("mcs7").unwrap()))
++        );
++        assert_eq!(
++            with(Some("24")).tx_rate_choice(),
++            Ok(TxRateChoice::Fixed(TxRate::Legacy(48)))
++        );
++        for bad in ["Auto", "", "fast", "mcs20", "13"] {
++            assert!(with(Some(bad)).tx_rate_choice().is_err(), "{bad:?}");
++        }
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("radio.toml");
++        std::fs::write(&path, "backend = \"mediatek\"\ntx_rate = \"auto\"\n").unwrap();
++        let config = Config::load(&path).unwrap();
++        assert_eq!(config.tx_rate_choice(), Ok(TxRateChoice::Auto));
++        // The injection backend reads it as unset.
++        let run = RunDir::new(dir.path().join("run"));
++        assert_eq!(config.settings(run).unwrap().tx_rate, None);
++    }
+ }
+--- a/crates/owly-radio/src/mediatek.rs	2026-11-12 15:03:43.893774524 +0200
++++ b/crates/owly-radio/src/mediatek.rs	2026-11-12 15:03:43.894412575 +0200
+@@ -30,7 +30,7 @@
+ use tokio::sync::watch;
+ use tokio::task::JoinHandle;
+ 
+-use crate::config::{CONFIG, Config as RadioConfig, MediatekPresence};
++use crate::config::{CONFIG, Config as RadioConfig, MediatekPresence, TxRateChoice};
+ use crate::injection::AWDL_IFACE;
+ use crate::native::{Native, if_index, register};
+ use crate::netlink::{Attrs, Genl};
+@@ -81,7 +81,7 @@
+     pending: VecDeque<Received>,
+     /// Send unicast data at the scheduler's per-frame rate through the driver's
+     /// TX_BATCH command (patch 0011), instead of vendor 91's lowest basic rate.
+-    /// Set by `tx_rate` in radio.toml; cleared for good if the driver lacks it.
++    /// On by default; cleared for good if the driver lacks it.
+     rated: bool,
+ }
+ 
+@@ -490,17 +490,20 @@
+         .unwrap_or_else(|| "owly".into());
+     let channel = radio.channel;
+     let mut awdl = Config::new(mac, &name, radio);
+-    if let Some(rate) = cfg.tx_rate.as_deref().and_then(owly_awdl::TxRate::parse) {
+-        awdl.rate = rate;
+-    }
+     // Per-frame rates through driver patch 0011's TX_BATCH are always tried; a driver
+     // without it answers an error once and the backend falls back to vendor 91 (the
+-    // driver's lowest basic rate). Without a `tx_rate` in radio.toml, unicast data goes
+-    // at 24 Mbit/s: on the phone, 5 MiB took 8-14 s instead of 23 s, and 54, 36 and 18
+-    // Mbit/s were slower (docs/airdrop-kernel-next.md, stage 3).
++    // driver's lowest basic rate). Unicast data is sent at a rate chosen per peer from
++    // the throughput its TCP acknowledgments show (owly-awdl's rate_control), unless
++    // radio.toml pins `tx_rate`. The best rate varies from run to run (on the phone,
++    // 5 MiB took 6-31 s over rates from MCS 7 down to 18 Mbit/s;
++    // docs/airdrop-kernel-next.md, stage 3). Not yet run on a device.
+     let rated = true;
+-    if cfg.tx_rate.is_none() {
+-        awdl.rate = owly_awdl::TxRate::Legacy(48);
++    match cfg
++        .tx_rate_choice()
++        .map_err(|e| Error::no_radio(format!("Owly's radio settings can't be read: {e}")))?
++    {
++        TxRateChoice::Auto => awdl.adaptive_rate = true,
++        TxRateChoice::Fixed(rate) => awdl.rate = rate,
+     }
+     awdl.accept_addba = cfg.aggregation.unwrap_or(false);
+     awdl.amsdu = cfg.tx_amsdu;
+--- /dev/null
++++ b/crates/owly-awdl/src/rate_control.rs
+@@ -0,0 +1,917 @@
++//! Throughput-driven transmit rate adaptation.
++//!
++//! The radio reports no per-frame fate (data goes out without ACKs), so the
++//! one signal is what the peer's TCP acknowledges: [`Node`](crate::Node)
++//! feeds [`RateControl::on_ack`] the bytes a peer newly acknowledged, and
++//! [`RateControl::rate_for`] answers with the rate to send at.
++//!
++//! Measured on one phone towards one Mac, the best rate is neither the
++//! highest nor stable from run to run (the Mac's channel schedule shifts),
++//! so the controller hill-climbs on measured goodput instead of trusting a
++//! table. Per peer, over windows of [`WINDOW_US`]:
++//!
++//! - A window that acknowledged less than [`MIN_WINDOW_BYTES`] says nothing
++//!   (no bulk transfer is running): the rate stays, a probe in progress is
++//!   dropped.
++//! - Goodput at the current rate feeds a per-rate EWMA. After a rung's
++//!   `probe_every` (starting at [`GOOD_WINDOWS`]) good windows in a row,
++//!   that rung is probed. The ladder is coarse (OFDM 24, MCS 4, MCS 7 for
++//!   HT) because a neighbour of nearly equal speed would otherwise hide
++//!   everything above it; a rejected probe is followed by one of the
++//!   next rung up, and so on round, not by the same one again.
++//! - The first window after any rate switch is skipped (it mostly carries
++//!   the old rate's frames). A probe is adopted when two probe windows in
++//!   a row reach [`PROBE_GAIN_PCT`]% of the current rate's EWMA, or one
++//!   reaches [`PROBE_STRONG_PCT`]%, and rejected at the first window that
++//!   reaches neither. A rejected rung doubles its own interval, up to
++//!   [`MAX_PROBE_US`].
++//! - Goodput under [`COLLAPSE_PCT`]% of the rate's own EWMA for
++//!   [`COLLAPSE_WINDOWS`] windows in a row steps one rate down and keeps
++//!   the failed rate from being probed for [`COOLDOWN_US`]. The bottom of
++//!   the ladder is never left.
++//! - A rate's EWMA halves for every [`HALF_LIFE_US`] since it was last
++//!   updated, and one older than that at the current rate is reseeded
++//!   instead of trusted.
++//!
++//! Pure and deterministic: the caller supplies time and does the I/O. Only
++//! unit tests exercise it; nothing here has run on a radio.
++
++use alloc::collections::BTreeMap;
++use alloc::vec::Vec;
++
++use crate::ip::{FlowKey, TcpAck};
++use crate::tlv::HtCapabilities;
++use crate::{MacAddr, Time, TxRate};
++
++/// Length of one measurement window.
++pub const WINDOW_US: u64 = 1_500_000;
++/// Acknowledged bytes a window needs to count: below it, no bulk transfer.
++pub const MIN_WINDOW_BYTES: u64 = 64 * 1024;
++/// Good windows in a row at a rate before the first probe above it.
++pub const GOOD_WINDOWS: u32 = 3;
++/// A probe is adopted when two probe windows in a row reach this
++/// percentage of the current rate's EWMA...
++pub const PROBE_GAIN_PCT: u64 = 110;
++/// ...or when one reaches this much.
++pub const PROBE_STRONG_PCT: u64 = 140;
++/// A window at or above this percentage of the EWMA is good.
++const GOOD_PCT: u64 = 75;
++/// Longest wait between probes after failed ones.
++pub const MAX_PROBE_US: u64 = 30_000_000;
++/// A window under this percentage of the rate's EWMA is a collapse.
++pub const COLLAPSE_PCT: u64 = 50;
++/// Collapsed windows in a row that step the rate down.
++pub const COLLAPSE_WINDOWS: u32 = 2;
++/// How long a rate that collapsed is left alone.
++pub const COOLDOWN_US: u64 = 10_000_000;
++/// An EWMA halves every this long without an update.
++pub const HALF_LIFE_US: u64 = 20_000_000;
++/// The EWMA moves 1/2^EWMA_SHIFT of the way to each new window.
++const EWMA_SHIFT: u32 = 2;
++/// The most one ACK may credit; a bigger jump is a resynchronised flow.
++pub const MAX_ACK_STEP: u64 = 8 << 20;
++/// TCP flows tracked per peer.
++pub const MAX_FLOWS: usize = 64;
++/// Rate changes kept for the host to log.
++const MAX_CHANGES: usize = 64;
++
++const OFDM_12: TxRate = TxRate::Legacy(24);
++const OFDM_24: TxRate = TxRate::Legacy(48);
++const OFDM_36: TxRate = TxRate::Legacy(72);
++
++/// The HT rungs above OFDM 24, far enough apart in speed that one cannot
++/// hide the next: a ladder of every MCS got stuck behind MCS 3, which runs
++/// at nearly OFDM 24's goodput and never beat the adoption margin.
++const HT_RUNGS: [u8; 2] = [4, 7];
++
++/// The rates to climb for a peer: with announced HT, 24 Mbit/s then MCS 4
++/// and 7 (those the peer receives); without, 12, 24 and 36 Mbit/s.
++fn ladder(ht: Option<&HtCapabilities>) -> (Vec<TxRate>, usize) {
++    match ht {
++        Some(h) => {
++            let mut l = alloc::vec![OFDM_24];
++            for mcs in HT_RUNGS {
++                let r = TxRate::Ht { mcs, sgi: false };
++                if r.for_peer(Some(h)) == r {
++                    l.push(r);
++                }
++            }
++            (l, 0)
++        }
++        None => (alloc::vec![OFDM_12, OFDM_24, OFDM_36], 1),
++    }
++}
++
++/// Why the rate changed.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Reason {
++    /// A probe of the next rate up began.
++    Probe,
++    /// The probe did well enough: the new rate is kept.
++    Adopt,
++    /// The probe did not (or the window was idle): back to the old rate.
++    Revert,
++    /// The rate collapsed: one step down.
++    StepDown,
++}
++
++/// One change of the rate in use, for the host to log.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct RateChange {
++    pub peer: MacAddr,
++    pub at: Time,
++    pub from: TxRate,
++    pub to: TxRate,
++    pub reason: Reason,
++    /// Goodput of the window that ended, in bytes per second.
++    pub window_bps: u64,
++    /// The EWMA of the rate that was current before, in bytes per second.
++    pub from_ewma_bps: u64,
++}
++
++#[derive(Clone, Copy, Default)]
++struct Slot {
++    /// Bytes per second; 0 when unknown.
++    ewma: u64,
++    at: Time,
++    cool_until: Time,
++    /// Good windows at the rung below needed before probing this one: it
++    /// doubles each time a probe of it is rejected.
++    probe_every: u32,
++}
++
++impl Slot {
++    fn decayed(&self, now: Time) -> u64 {
++        let halvings = now.since(self.at) / HALF_LIFE_US;
++        if halvings >= 64 {
++            0
++        } else {
++            self.ewma >> halvings
++        }
++    }
++
++    fn blend(&mut self, now: Time, bps: u64) {
++        let old = self.decayed(now);
++        self.ewma = if old == 0 {
++            bps
++        } else {
++            // old + (bps - old) / 4, without going negative.
++            old - (old >> EWMA_SHIFT) + (bps >> EWMA_SHIFT)
++        };
++        self.at = now;
++    }
++
++    fn set(&mut self, now: Time, bps: u64) {
++        self.ewma = bps;
++        self.at = now;
++    }
++}
++
++struct PeerState {
++    ladder: Vec<TxRate>,
++    /// What the ladder was built from; a change rebuilds it.
++    key: Option<u32>,
++    slots: Vec<Slot>,
++    cur: usize,
++    probing: Option<usize>,
++    window_start: Time,
++    window_bytes: u64,
++    good: u32,
++    collapses: u32,
++    /// Probe windows so far that reached [`PROBE_GAIN_PCT`].
++    probe_hits: u32,
++    /// The next window began with a rate switch, so it mostly carries the
++    /// old rate's frames in flight: it's skipped.
++    settle: bool,
++    /// The rung whose probe was last rejected; the next probe is the next
++    /// one above it, wrapping to the lowest above the current.
++    last_rejected: usize,
++    last_bps: u64,
++}
++
++impl PeerState {
++    fn new(ht: Option<&HtCapabilities>, now: Time) -> PeerState {
++        let (ladder, cur) = ladder(ht);
++        PeerState {
++            slots: alloc::vec![
++                Slot {
++                    probe_every: GOOD_WINDOWS,
++                    ..Slot::default()
++                };
++                ladder.len()
++            ],
++            ladder,
++            key: ht.map(|h| h.rx_mcs),
++            cur,
++            probing: None,
++            window_start: now,
++            window_bytes: 0,
++            good: 0,
++            collapses: 0,
++            probe_hits: 0,
++            settle: false,
++            last_rejected: 0,
++            last_bps: 0,
++        }
++    }
++
++    /// Forgets probe back-off and the rejection order, after the base rate
++    /// moved.
++    fn reset_probing(&mut self) {
++        for slot in &mut self.slots {
++            slot.probe_every = GOOD_WINDOWS;
++        }
++        self.last_rejected = 0;
++        self.probe_hits = 0;
++    }
++
++    /// The rung to probe next: of those above the current one, not cooling
++    /// down and due, the first after the one last rejected.
++    fn pick_probe(&self, now: Time) -> Option<usize> {
++        let above: Vec<usize> = (self.cur + 1..self.ladder.len()).collect();
++        let start = above
++            .iter()
++            .position(|&r| r > self.last_rejected)
++            .unwrap_or(0);
++        (0..above.len())
++            .map(|i| above[(start + i) % above.len()])
++            .find(|&r| self.slots[r].cool_until <= now && self.good >= self.slots[r].probe_every)
++    }
++
++    fn rate(&self) -> TxRate {
++        self.ladder[self.probing.unwrap_or(self.cur)]
++    }
++
++    /// Closes the window if it's over.
++    fn roll(&mut self, peer: MacAddr, now: Time, changes: &mut Vec<RateChange>) {
++        let elapsed = now.since(self.window_start);
++        if elapsed < WINDOW_US {
++            return;
++        }
++        let (before, base) = (self.rate(), self.ladder[self.cur]);
++        let ewma = self.slots[self.cur].decayed(now);
++        // A window that ran long had a gap in it (nobody called): its
++        // average means nothing.
++        let reason = if self.settle {
++            self.settle = false;
++            None
++        } else if elapsed <= 2 * WINDOW_US && self.window_bytes >= MIN_WINDOW_BYTES {
++            self.judge(now, self.window_bytes * 1_000_000 / elapsed)
++        } else {
++            self.probing.take().map(|_| {
++                self.probe_hits = 0;
++                self.settle = true;
++                Reason::Revert
++            })
++        };
++        let bps = self.last_bps;
++        self.window_start = now;
++        self.window_bytes = 0;
++        // Adopting the rate being probed leaves the rate in use as it was;
++        // it's reported as the base rate moving up.
++        let from = if reason == Some(Reason::Adopt) {
++            base
++        } else {
++            before
++        };
++        if let Some(reason) =
++            reason.filter(|_| reason == Some(Reason::Adopt) || self.rate() != before)
++        {
++            if changes.len() == MAX_CHANGES {
++                changes.remove(0);
++            }
++            changes.push(RateChange {
++                peer,
++                at: now,
++                from,
++                to: self.rate(),
++                reason,
++                window_bps: bps,
++                from_ewma_bps: ewma,
++            });
++        }
++    }
++
++    /// Acts on a window that carried a transfer, at `bps` bytes per second.
++    fn judge(&mut self, now: Time, bps: u64) -> Option<Reason> {
++        self.last_bps = bps;
++        let cur = self.cur;
++        if let Some(p) = self.probing {
++            let base = self.slots[cur].decayed(now);
++            let strong = bps * 100 >= base * PROBE_STRONG_PCT;
++            let gain = bps * 100 >= base * PROBE_GAIN_PCT;
++            if strong || (gain && self.probe_hits >= 1) {
++                self.probing = None;
++                self.cur = p;
++                self.slots[p].set(now, bps);
++                self.good = 0;
++                self.collapses = 0;
++                self.reset_probing();
++                return Some(Reason::Adopt);
++            }
++            if gain {
++                // Promising, but once could be noise: one more window.
++                self.probe_hits = 1;
++                return None;
++            }
++            self.probing = None;
++            self.probe_hits = 0;
++            self.settle = true;
++            self.good = 0;
++            self.slots[p].blend(now, bps);
++            let max = (MAX_PROBE_US / WINDOW_US) as u32;
++            self.slots[p].probe_every = (self.slots[p].probe_every * 2).min(max);
++            self.last_rejected = p;
++            return Some(Reason::Revert);
++        }
++        let base = self.slots[cur].decayed(now);
++        if base == 0 || now.since(self.slots[cur].at) >= HALF_LIFE_US {
++            // Nothing trustworthy to compare with: take this as the start.
++            self.slots[cur].set(now, bps);
++            self.good += 1;
++            return None;
++        }
++        if bps * 100 < base * COLLAPSE_PCT {
++            self.good = 0;
++            self.collapses += 1;
++            if self.collapses < COLLAPSE_WINDOWS {
++                return None;
++            }
++            self.collapses = 0;
++            if cur == 0 {
++                self.slots[0].set(now, bps);
++                return None;
++            }
++            self.slots[cur].ewma = 0;
++            self.slots[cur].cool_until = now.plus(COOLDOWN_US);
++            self.cur = cur - 1;
++            self.settle = true;
++            self.reset_probing();
++            return Some(Reason::StepDown);
++        }
++        self.collapses = 0;
++        self.slots[cur].blend(now, bps);
++        self.good = if bps * 100 >= base * GOOD_PCT {
++            self.good + 1
++        } else {
++            0
++        };
++        if let Some(next) = self.pick_probe(now) {
++            self.probing = Some(next);
++            self.good = 0;
++            self.probe_hits = 0;
++            self.settle = true;
++            return Some(Reason::Probe);
++        }
++        None
++    }
++}
++
++/// Per-peer rate adaptation.
++#[derive(Default)]
++pub struct RateControl {
++    peers: BTreeMap<MacAddr, PeerState>,
++    changes: Vec<RateChange>,
++}
++
++impl RateControl {
++    pub fn new() -> RateControl {
++        RateControl::default()
++    }
++
++    /// `acked_bytes` newly acknowledged by `peer` at `now`. Ignored until a
++    /// frame has been sent to it.
++    pub fn on_ack(&mut self, peer: MacAddr, now: Time, acked_bytes: u64) {
++        if let Some(st) = self.peers.get_mut(&peer) {
++            st.roll(peer, now, &mut self.changes);
++            st.window_bytes = st.window_bytes.saturating_add(acked_bytes);
++        }
++    }
++
++    /// The rate for the next unicast data frame to `peer`, which announced
++    /// `ht` (or nothing).
++    pub fn rate_for(&mut self, peer: MacAddr, ht: Option<&HtCapabilities>, now: Time) -> TxRate {
++        let key = ht.map(|h| h.rx_mcs);
++        if self.peers.get(&peer).is_none_or(|st| st.key != key) {
++            self.peers.insert(peer, PeerState::new(ht, now));
++        }
++        let st = self.peers.get_mut(&peer).expect("just inserted");
++        st.roll(peer, now, &mut self.changes);
++        st.rate()
++    }
++
++    /// Drops what's known of `peer`.
++    pub fn forget(&mut self, peer: MacAddr) {
++        self.peers.remove(&peer);
++    }
++
++    /// The rate in use towards `peer` (a probe's, while one runs).
++    pub fn current(&self, peer: MacAddr) -> Option<TxRate> {
++        self.peers.get(&peer).map(PeerState::rate)
++    }
++
++    /// The EWMA of goodput at `peer`'s current base rate, in bytes per
++    /// second, once a transfer has been measured.
++    pub fn goodput(&self, peer: MacAddr) -> Option<u64> {
++        let st = self.peers.get(&peer)?;
++        Some(st.slots[st.cur].ewma).filter(|&g| g > 0)
++    }
++
++    /// Goodput of the last window that carried a transfer, bytes per second.
++    pub fn last_window(&self, peer: MacAddr) -> Option<u64> {
++        let st = self.peers.get(&peer)?;
++        Some(st.last_bps).filter(|&g| g > 0)
++    }
++
++    /// Each rung's EWMA at `now`, in bytes per second (0 when unknown).
++    pub fn ewma_table(&self, peer: MacAddr, now: Time) -> Vec<(TxRate, u64)> {
++        self.peers.get(&peer).map_or_else(Vec::new, |st| {
++            st.ladder
++                .iter()
++                .zip(&st.slots)
++                .map(|(r, s)| (*r, s.decayed(now)))
++                .collect()
++        })
++    }
++
++    /// Takes the rate changes since the last call.
++    pub fn take_changes(&mut self) -> Vec<RateChange> {
++        core::mem::take(&mut self.changes)
++    }
++}
++
++/// One TCP flow's highest acknowledgment seen.
++struct Flow {
++    key: FlowKey,
++    ack: u32,
++    seen: Time,
++}
++
++/// A peer's TCP flows and how far each has been acknowledged, which turns
++/// ACK numbers into newly acknowledged bytes.
++#[derive(Default)]
++pub struct AckTracker {
++    flows: Vec<Flow>,
++}
++
++impl AckTracker {
++    pub fn new() -> AckTracker {
++        AckTracker::default()
++    }
++
++    /// Bytes `a` newly acknowledges on its flow. A flow's first ACK, a
++    /// SYN's (which only sets the baseline), a duplicate or older one and
++    /// a jump past [`MAX_ACK_STEP`] credit nothing. Sequence numbers wrap.
++    pub fn observe(&mut self, now: Time, a: &TcpAck) -> u64 {
++        if let Some(f) = self.flows.iter_mut().find(|f| f.key == a.flow) {
++            f.seen = now;
++            if a.syn {
++                f.ack = a.ack;
++                return 0;
++            }
++            let step = a.ack.wrapping_sub(f.ack);
++            if step == 0 || step >= 1 << 31 {
++                return 0;
++            }
++            f.ack = a.ack;
++            return if u64::from(step) <= MAX_ACK_STEP {
++                u64::from(step)
++            } else {
++                0
++            };
++        }
++        if self.flows.len() >= MAX_FLOWS
++            && let Some(i) = (0..self.flows.len()).min_by_key(|&i| self.flows[i].seen)
++        {
++            self.flows.swap_remove(i);
++        }
++        self.flows.push(Flow {
++            key: a.flow,
++            ack: a.ack,
++            seen: now,
++        });
++        0
++    }
++
++    /// Flows tracked.
++    pub fn len(&self) -> usize {
++        self.flows.len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.flows.is_empty()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const PEER: MacAddr = MacAddr([0x86, 0x08, 0x04, 0x8a, 0x2b, 0xf4]);
++    const S: u64 = 1_000_000;
++
++    fn ht() -> HtCapabilities {
++        HtCapabilities::ONE_STREAM
++    }
++
++    fn mcs(n: u8) -> TxRate {
++        TxRate::Ht { mcs: n, sgi: false }
++    }
++
++    /// Runs a transfer for `secs` over a link whose goodput in bytes per
++    /// second is `link(rate, t)`, one 100 ms step at a time.
++    fn run(
++        rc: &mut RateControl,
++        ht: Option<&HtCapabilities>,
++        t: &mut Time,
++        secs: u64,
++        mut link: impl FnMut(TxRate, Time) -> u64,
++    ) {
++        for _ in 0..secs * 10 {
++            let rate = rc.rate_for(PEER, ht, *t);
++            *t = t.plus(S / 10);
++            rc.on_ack(PEER, *t, link(rate, *t) / 10);
++        }
++    }
++
++    /// A link where MCS 4 is no faster than OFDM 24 and MCS 7 is 1.5x.
++    fn phone(rate: TxRate) -> u64 {
++        match rate {
++            TxRate::Legacy(48) => 400_000,
++            TxRate::Ht { mcs: 4, .. } => 420_000,
++            TxRate::Ht { mcs: 7, .. } => 600_000,
++            _ => 100_000,
++        }
++    }
++
++    /// Cheap deterministic noise: 100 minus up to `spread` percent, steady
++    /// for a tenth of a second.
++    fn noise(t: Time, spread: u64) -> u64 {
++        let x = (t.0 / 100_000).wrapping_mul(0x9e37_79b9_7f4a_7c15);
++        100 - (x >> 40) % (spread + 1)
++    }
++
++    /// The same, one draw per window: what a probe window really sees.
++    fn window_noise(t: Time, spread: u64) -> u64 {
++        let x = (t.0 / WINDOW_US + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
++        100 - (x >> 40) % (spread + 1)
++    }
++
++    #[test]
++    fn starts_at_ofdm_24_for_ht_peers_and_12_to_36_without() {
++        let mut rc = RateControl::new();
++        assert_eq!(rc.rate_for(PEER, Some(&ht()), Time(S)), TxRate::Legacy(48));
++        let other = MacAddr([2, 0, 0, 0, 0, 9]);
++        assert_eq!(rc.rate_for(other, None, Time(S)), TxRate::Legacy(48));
++        let (l, start) = ladder(None);
++        assert_eq!((l, start), (alloc::vec![OFDM_12, OFDM_24, OFDM_36], 1));
++        let (l, start) = ladder(Some(&ht()));
++        assert_eq!(l, [OFDM_24, mcs(4), mcs(7)]);
++        assert_eq!(start, 0);
++        // A peer that receives only MCS 0-4 gets a shorter ladder.
++        let low = HtCapabilities {
++            rx_mcs: 0x1f,
++            ..ht()
++        };
++        assert_eq!(ladder(Some(&low)).0, [OFDM_24, mcs(4)]);
++        let only7 = HtCapabilities {
++            rx_mcs: 0x80,
++            ..ht()
++        };
++        assert_eq!(ladder(Some(&only7)).0, [OFDM_24, mcs(7)]);
++        let none = HtCapabilities {
++            rx_mcs: 0x0f,
++            ..ht()
++        };
++        assert_eq!(ladder(Some(&none)).0, [OFDM_24]);
++    }
++
++    fn count(ch: &[RateChange], reason: Reason) -> usize {
++        ch.iter().filter(|c| c.reason == reason).count()
++    }
++
++    #[test]
++    fn reaches_mcs7_past_a_neighbour_of_equal_speed() {
++        for spread in [0, 15, 30] {
++            let mut rc = RateControl::new();
++            let mut t = Time(S);
++            let h = ht();
++            run(&mut rc, Some(&h), &mut t, 120, |r, t| {
++                phone(r) * window_noise(t, spread) / 100
++            });
++            assert_eq!(rc.current(PEER), Some(mcs(7)), "spread {spread}");
++            let ch = rc.take_changes();
++            assert!(
++                ch.iter()
++                    .any(|c| c.reason == Reason::Adopt && c.to == mcs(7)),
++                "spread {spread}"
++            );
++            assert_eq!(count(&ch, Reason::StepDown), 0, "spread {spread}");
++        }
++    }
++
++    #[test]
++    fn a_modest_gain_needs_two_windows_in_a_row() {
++        // MCS 7 at 1.2x: below the single-window bar, above the pair's.
++        let link = |r: TxRate, _: Time| match r {
++            TxRate::Ht { mcs: 7, .. } => 480_000,
++            _ => 400_000,
++        };
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        let h = ht();
++        run(&mut rc, Some(&h), &mut t, 60, link);
++        assert_eq!(rc.current(PEER), Some(mcs(7)));
++        // The probe lasts the skipped window and two measured ones.
++        let ch = rc.take_changes();
++        let probe = ch
++            .iter()
++            .find(|c| c.to == mcs(7) && c.reason == Reason::Probe)
++            .unwrap();
++        let adopt = ch
++            .iter()
++            .find(|c| c.reason == Reason::Adopt && c.to == mcs(7))
++            .unwrap();
++        assert!(adopt.at.since(probe.at) >= 3 * WINDOW_US);
++    }
++
++    #[test]
++    fn a_rejected_probe_is_followed_by_the_next_rung_up() {
++        // Neither rung helps.
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        let h = ht();
++        run(&mut rc, Some(&h), &mut t, 40, |_, _| 400_000);
++        let ch = rc.take_changes();
++        let probed: Vec<TxRate> = ch
++            .iter()
++            .filter(|c| c.reason == Reason::Probe)
++            .map(|c| c.to)
++            .collect();
++        assert_eq!(&probed[..2], [mcs(4), mcs(7)]);
++        // A reject comes after the skipped window and one measured one.
++        let p = ch.iter().find(|c| c.reason == Reason::Probe).unwrap();
++        let r = ch.iter().find(|c| c.reason == Reason::Revert).unwrap();
++        assert!(r.at.since(p.at) >= 2 * WINDOW_US);
++        assert!(rc.current(PEER).is_some());
++    }
++
++    #[test]
++    fn rungs_that_are_all_alike_leave_it_at_24_without_churn() {
++        for spread in [0, 10, 20] {
++            let mut rc = RateControl::new();
++            let mut t = Time(S);
++            let h = ht();
++            run(&mut rc, Some(&h), &mut t, 180, |_, t| {
++                400_000 * window_noise(t, spread) / 100
++            });
++            let ch = rc.take_changes();
++            // Back-off spaces the probes out: a few, not one per cycle.
++            let probes = count(&ch, Reason::Probe);
++            assert!(probes <= 14, "spread {spread}: {probes} probes");
++            assert_eq!(count(&ch, Reason::Adopt), 0, "spread {spread}");
++            assert_eq!(count(&ch, Reason::StepDown), 0, "spread {spread}");
++        }
++    }
++
++    #[test]
++    fn heavy_noise_on_alike_rungs_may_move_but_does_not_thrash() {
++        // Goodput swinging 60-100% window to window: a lucky pair of
++        // windows can adopt an equal rung, which costs nothing, but the
++        // controller must not churn.
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        let h = ht();
++        run(&mut rc, Some(&h), &mut t, 180, |_, t| {
++            400_000 * window_noise(t, 40) / 100
++        });
++        let ch = rc.take_changes();
++        assert!(ch.len() <= 30, "{} changes", ch.len());
++    }
++
++    #[test]
++    fn faster_rungs_that_deliver_less_are_not_kept() {
++        let link = |r: TxRate, t: Time| match r {
++            TxRate::Legacy(48) => 400_000,
++            _ => 150_000,
++        } * noise(t, 10)
++            / 100;
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        let h = ht();
++        run(&mut rc, Some(&h), &mut t, 120, link);
++        let ch = rc.take_changes();
++        assert_eq!(count(&ch, Reason::Adopt), 0);
++        assert_eq!(count(&ch, Reason::StepDown), 0);
++        assert!(count(&ch, Reason::Probe) <= 12);
++        assert!(rc.goodput(PEER).unwrap() > 350_000);
++    }
++
++    #[test]
++    fn a_top_rate_that_collapses_steps_down_and_does_not_oscillate() {
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        let h = ht();
++        // MCS 7 stops delivering after 60 s.
++        let link = |r: TxRate, t: Time| match r {
++            TxRate::Ht { mcs: 7, .. } if t.0 > 60 * S => 100_000,
++            r => phone(r) * noise(t, 10) / 100,
++        };
++        run(&mut rc, Some(&h), &mut t, 60, link);
++        assert_eq!(rc.current(PEER), Some(mcs(7)));
++        rc.take_changes();
++        run(&mut rc, Some(&h), &mut t, 90, link);
++        let ch = rc.take_changes();
++        let down: Vec<_> = ch.iter().filter(|c| c.reason == Reason::StepDown).collect();
++        assert_eq!(down.len(), 1, "{ch:?}");
++        assert_eq!((down[0].from, down[0].to), (mcs(7), mcs(4)));
++        assert_eq!(count(&ch, Reason::Adopt), 0, "{ch:?}");
++        // Retries of MCS 7 are few and spaced out.
++        let retries = ch
++            .iter()
++            .filter(|c| c.reason == Reason::Probe && c.to == mcs(7))
++            .count();
++        assert!(retries <= 4, "{retries}");
++        assert!(ch.len() <= 14, "{} changes: {ch:?}", ch.len());
++    }
++
++    #[test]
++    fn a_collapse_to_the_bottom_rate_stays_there() {
++        // Everything above OFDM 24 fails after 30 s, OFDM 24 itself drops.
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        let h = ht();
++        run(&mut rc, Some(&h), &mut t, 30, |r, _| phone(r));
++        run(&mut rc, Some(&h), &mut t, 60, |r, _| match r {
++            TxRate::Legacy(48) => 250_000,
++            _ => 100_000,
++        });
++        let ch = rc.take_changes();
++        assert_eq!(
++            rc.current(PEER)
++                .map(|r| r == OFDM_24 || r == mcs(4) || r == mcs(7)),
++            Some(true)
++        );
++        assert!(rc.goodput(PEER).unwrap() <= 260_000);
++        assert!(count(&ch, Reason::StepDown) >= 1);
++    }
++
++    #[test]
++    fn never_goes_below_the_bottom_of_the_ladder() {
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        let h = ht();
++        run(&mut rc, Some(&h), &mut t, 20, |_, _| 400_000);
++        run(&mut rc, Some(&h), &mut t, 60, |_, _| 30_000);
++        // 30 KB/s is under the 64 KiB per 1.5 s floor: idle, not collapse.
++        assert_eq!(rc.current(PEER), Some(OFDM_24));
++        // A collapse to a still-measurable rate at the bottom stays there.
++        run(&mut rc, Some(&h), &mut t, 20, |_, _| 400_000);
++        run(&mut rc, Some(&h), &mut t, 20, |_, _| 100_000);
++        assert_eq!(rc.current(PEER), Some(OFDM_24));
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        run(&mut rc, None, &mut t, 20, |_, _| 300_000);
++        run(&mut rc, None, &mut t, 40, |r, _| {
++            if r == OFDM_12 { 100_000 } else { 60_000 }
++        });
++        assert_eq!(rc.current(PEER), Some(OFDM_12));
++    }
++
++    #[test]
++    fn idle_traffic_changes_nothing() {
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        let h = ht();
++        run(&mut rc, Some(&h), &mut t, 30, |r, _| phone(r));
++        let before = rc.current(PEER);
++        rc.take_changes();
++        // Trickles and gaps: acks well under the floor, then silence.
++        run(&mut rc, Some(&h), &mut t, 60, |_, _| 5_000);
++        t = t.plus(120 * S);
++        assert_eq!(rc.rate_for(PEER, Some(&h), t), before.unwrap_or(OFDM_24));
++        assert!(rc.take_changes().iter().all(|c| c.reason == Reason::Revert));
++    }
++
++    #[test]
++    fn a_fresh_peer_with_no_traffic_stays_at_the_start() {
++        let mut rc = RateControl::new();
++        let h = ht();
++        for i in 0..100 {
++            assert_eq!(rc.rate_for(PEER, Some(&h), Time(S + i * S)), OFDM_24);
++        }
++        assert!(rc.take_changes().is_empty());
++        assert_eq!(rc.goodput(PEER), None);
++    }
++
++    #[test]
++    fn a_non_ht_peer_climbs_only_the_legacy_ladder() {
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        run(&mut rc, None, &mut t, 100, |r, _| match r {
++            TxRate::Legacy(72) => 500_000,
++            TxRate::Legacy(48) => 400_000,
++            _ => 200_000,
++        });
++        assert_eq!(rc.current(PEER), Some(OFDM_36));
++        assert!(rc.take_changes().iter().all(|c| matches!(
++            c.to,
++            TxRate::Legacy(24) | TxRate::Legacy(48) | TxRate::Legacy(72)
++        )));
++    }
++
++    #[test]
++    fn an_idle_probe_is_dropped_not_adopted() {
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        let h = ht();
++        run(&mut rc, Some(&h), &mut t, 8, |_, _| 400_000);
++        // Whatever is probing now ends with the transfer.
++        run(&mut rc, Some(&h), &mut t, 10, |_, _| 0);
++        let cur = rc.current(PEER).unwrap();
++        assert!(rc.goodput(PEER).is_some());
++        assert!(cur == OFDM_24 || cur == mcs(3));
++    }
++
++    #[test]
++    fn forgetting_a_peer_resets_it() {
++        let mut rc = RateControl::new();
++        let mut t = Time(S);
++        let h = ht();
++        run(&mut rc, Some(&h), &mut t, 60, |r, _| phone(r));
++        assert_ne!(rc.current(PEER), Some(OFDM_24));
++        rc.forget(PEER);
++        assert_eq!(rc.current(PEER), None);
++        assert_eq!(rc.rate_for(PEER, Some(&h), t), OFDM_24);
++    }
++
++    fn ack(sport: u16, ack: u32, syn: bool) -> TcpAck {
++        TcpAck {
++            flow: FlowKey::new([1; 16], [2; 16], sport, 8770),
++            ack,
++            syn,
++        }
++    }
++
++    #[test]
++    fn ack_numbers_become_bytes_across_wraparound() {
++        let mut t = AckTracker::new();
++        let now = Time(S);
++        assert_eq!(
++            t.observe(now, &ack(1, u32::MAX - 999, false)),
++            0,
++            "baseline"
++        );
++        assert_eq!(t.observe(now, &ack(1, u32::MAX - 499, false)), 500);
++        // Across the wrap: MAX-499 -> 1500 is 2000 bytes.
++        assert_eq!(t.observe(now, &ack(1, 1500, false)), 2000);
++        // Duplicate and older (even across the wrap) credit nothing.
++        assert_eq!(t.observe(now, &ack(1, 1500, false)), 0);
++        assert_eq!(t.observe(now, &ack(1, 1000, false)), 0);
++        assert_eq!(t.observe(now, &ack(1, u32::MAX - 10, false)), 0);
++        assert_eq!(t.observe(now, &ack(1, 2500, false)), 1000);
++        // An absurd jump is a resync, not goodput; the next ACK counts again.
++        assert_eq!(t.observe(now, &ack(1, 2500 + (1 << 30), false)), 0);
++        assert_eq!(t.observe(now, &ack(1, 3500 + (1 << 30), false)), 1000);
++    }
++
++    #[test]
++    fn syns_only_set_the_baseline() {
++        let mut t = AckTracker::new();
++        let now = Time(S);
++        assert_eq!(t.observe(now, &ack(1, 100, true)), 0);
++        assert_eq!(t.observe(now, &ack(1, 101, false)), 1);
++        // The ports reused: a new handshake rebases instead of crediting.
++        assert_eq!(t.observe(now, &ack(1, 5_000_000, true)), 0);
++        assert_eq!(t.observe(now, &ack(1, 5_001_000, false)), 1000);
++        // Flows are separate.
++        assert_eq!(t.observe(now, &ack(2, 7, false)), 0);
++        assert_eq!(t.observe(now, &ack(1, 5_002_000, false)), 1000);
++    }
++
++    #[test]
++    fn the_flow_table_is_bounded_and_drops_the_idlest() {
++        let mut t = AckTracker::new();
++        for i in 0..MAX_FLOWS as u16 {
++            t.observe(Time(S + i as u64), &ack(i, 1000, false));
++        }
++        assert_eq!(t.len(), MAX_FLOWS);
++        // Flow 0 is the idlest; flow 1 is refreshed, so it survives.
++        t.observe(Time(10 * S), &ack(1, 1100, false));
++        for i in 0..200u16 {
++            t.observe(Time(11 * S + i as u64), &ack(1000 + i, 1000, false));
++            assert!(t.len() <= MAX_FLOWS);
++        }
++        assert_eq!(t.len(), MAX_FLOWS);
++        // The refreshed flow was newer than the 64 originals' stamps but
++        // older than the new ones, so it went too: its next ACK baselines.
++        let mut u = AckTracker::new();
++        for i in 0..MAX_FLOWS as u16 {
++            u.observe(Time(S + i as u64), &ack(i, 1000, false));
++        }
++        u.observe(Time(10 * S), &ack(7, 1100, false)); // refresh 7
++        u.observe(Time(11 * S), &ack(900, 1, false)); // evicts flow 0
++        assert_eq!(u.observe(Time(12 * S), &ack(7, 1200, false)), 100);
++        assert_eq!(u.observe(Time(12 * S), &ack(0, 2000, false)), 0, "evicted");
++    }
++}

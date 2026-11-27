@@ -1,0 +1,650 @@
+diff --git a/crates/owly-airdrop/src/driver/staging.rs b/crates/owly-airdrop/src/driver/staging.rs
+index 6f406d1..9185de7 100644
+--- a/crates/owly-airdrop/src/driver/staging.rs
++++ b/crates/owly-airdrop/src/driver/staging.rs
+@@ -130,12 +130,20 @@ fn move_unique(from: &Path, dest: &Path, name: &str) -> io::Result<PathBuf> {
+     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free name"))
+ }
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(all(target_os = "linux", target_env = "gnu"))]
+ fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+     use nix::fcntl::{AT_FDCWD, RenameFlags, renameat2};
+     renameat2(AT_FDCWD, from, AT_FDCWD, to, RenameFlags::RENAME_NOREPLACE).map_err(io::Error::from)
+ }
+ 
++/// Where nix has no `renameat2` (musl), a hard link, which fails when `to`
++/// exists, then the unlink of `from`.
++#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
++fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
++    std::fs::hard_link(from, to)?;
++    std::fs::remove_file(from)
++}
++
+ /// Without an atomic no-replace rename, check first. The race is with the
+ /// destination's owner, not with the sender.
+ #[cfg(not(target_os = "linux"))]
+diff --git a/crates/owly-radio/src/config.rs b/crates/owly-radio/src/config.rs
+index d57acd0..42f2086 100644
+--- a/crates/owly-radio/src/config.rs
++++ b/crates/owly-radio/src/config.rs
+@@ -1,6 +1,7 @@
+ //! `/etc/owly/radio.toml`: how the radio is set up on this machine.
+ //!
+ //! ```toml
++//! backend = "mediatek"     # for a phone with no monitor mode (MediaTek gen4m); else injection
+ //! station = "wlan0"        # the Wi-Fi interface to use; else the first station
+ //! allow_untested = false   # run on a card the quirks table doesn't mark tested
+ //! reconnect_after = true   # overrides the driver's reconnect_after_monitor
+@@ -33,6 +34,7 @@ pub const CONFIG: &str = "/etc/owly/radio.toml";
+ #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct Config {
++    pub backend: Option<String>,
+     pub station: Option<String>,
+     #[serde(default)]
+     pub allow_untested: bool,
+@@ -56,6 +58,18 @@ impl Config {
+         }
+     }
+ 
++    /// Whether radio.toml selects the MediaTek backend, which has none of
++    /// the injection backend's settings.
++    pub fn mediatek(&self) -> Result<bool, String> {
++        match self.backend.as_deref() {
++            None | Some("injection") => Ok(false),
++            Some("mediatek") => Ok(true),
++            Some(b) => Err(format!(
++                "{CONFIG}: backend is \"injection\" or \"mediatek\", not {b:?}"
++            )),
++        }
++    }
++
+     /// The injection backend's settings, with the quirks table and its
+     /// overrides from `/etc/owly`.
+     pub fn settings(self, run_dir: RunDir) -> Result<Settings, String> {
+diff --git a/crates/owly-radio/src/lib.rs b/crates/owly-radio/src/lib.rs
+index 0c7e80e..266a421 100644
+--- a/crates/owly-radio/src/lib.rs
++++ b/crates/owly-radio/src/lib.rs
+@@ -13,6 +13,7 @@ pub mod config;
+ pub mod fake;
+ pub mod injection;
+ pub mod journal;
++pub mod mediatek;
+ pub mod native;
+ pub mod netlink;
+ pub mod nl80211;
+diff --git a/crates/owly-radio/src/mediatek.rs b/crates/owly-radio/src/mediatek.rs
+new file mode 100644
+index 0000000..c86d96d
+--- /dev/null
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -0,0 +1,432 @@
++//! A radio with no monitor mode: MediaTek's gen4m driver (the Jolla phone),
++//! which owly-awdl drives through two vendor primitives instead.
++//!
++//! Its [`Air`] sends a frame as an nl80211 vendor command (OUI 0x000CE7,
++//! subcommand 90) that has the firmware transmit it on the station's
++//! channel, and receives what the firmware's ICS sniffer delivers on
++//! `/dev/fw_log_ics`. Nothing about the radio changes: the station stays
++//! associated on its channel, so this is [shared](crate::quirks::Mode::Shared)
++//! placement only, and there is no monitor interface and no recovery
++//! journal. `awdl0` is the same TAP device [`Native`] makes.
++//!
++//! `/etc/owly/radio.toml` selects it with `backend = "mediatek"`; `station`
++//! names the interface (`wlan0` by default).
++
++use std::collections::VecDeque;
++use std::io;
++use std::os::fd::{AsRawFd, OwnedFd};
++use std::time::Duration;
++
++use owly_awdl::driver::{Air, Received};
++use owly_awdl::frame::Frame;
++use owly_awdl::{Channel, Config, Presence, RadioConstraints};
++use tokio::io::unix::AsyncFd;
++use tokio::sync::watch;
++use tokio::task::JoinHandle;
++
++use crate::config::{CONFIG, Config as RadioConfig};
++use crate::injection::AWDL_IFACE;
++use crate::native::{Native, if_index, register};
++use crate::netlink::{Attrs, Genl};
++use crate::probe::{missing, social_channel};
++use crate::quirks::Mode;
++use crate::radio::{Announce, Backend, Capabilities, Error, Link, LinkState, Status};
++use crate::rtnl::Rtnl;
++use crate::sys::{Ops, System};
++
++/// The interface to use when radio.toml names none.
++pub const STATION: &str = "wlan0";
++/// The ICS sniffer's character device.
++pub const ICS_DEVICE: &str = "/dev/fw_log_ics";
++
++const CMD_VENDOR: u8 = 103;
++const ATTR_IFINDEX: u16 = 3;
++const ATTR_VENDOR_ID: u16 = 195;
++const ATTR_VENDOR_SUBCMD: u16 = 196;
++const ATTR_VENDOR_DATA: u16 = 197;
++/// MediaTek's OUI, and its transmit-a-raw-frame subcommand.
++const VENDOR_MTK: u32 = 0x0000_0CE7;
++const SUBCMD_INJECT_FRAME: u32 = 90;
++
++/// `SIOCDEVPRIVATE + 1`: gen4m's private string commands.
++const SIOCDEVPRIVATE_1: u32 = 0x89F1;
++/// The sniffer's own commands: mode MAC-ICS, on.
++const SNIFFER_ON: &str = "SNIFFER=2-1-0-0-1-0-0-0-0-0";
++const PRIV_CMD_SIZE: usize = 512;
++/// `_IOW(0xfc, 1, int)` and `_IOW(0xfc, 0, int)`, whose argument is the
++/// value itself.
++const ICS_SET_LEVEL: u32 = 0x4004_fc01;
++const ICS_ON_OFF: u32 = 0x4004_fc00;
++
++/// `Air` on the vendor command and the ICS sniffer.
++struct MediatekAir {
++    genl: Genl,
++    ifindex: u32,
++    ics: AsyncFd<OwnedFd>,
++    buf: Vec<u8>,
++    /// Frames read and not yet handed out: a read may hold several records.
++    pending: VecDeque<Received>,
++}
++
++impl MediatekAir {
++    fn open(iface: &str) -> io::Result<MediatekAir> {
++        let ifindex = if_index(iface)?;
++        let genl = Genl::open("nl80211")?;
++        let ics = open_sniffer(iface)?;
++        Ok(MediatekAir {
++            genl,
++            ifindex,
++            ics: register(ics)?,
++            buf: vec![0; 64 * 1024],
++            pending: VecDeque::new(),
++        })
++    }
++}
++
++impl Air for MediatekAir {
++    async fn recv(&mut self) -> io::Result<Received> {
++        loop {
++            if let Some(rx) = self.pending.pop_front() {
++                return Ok(rx);
++            }
++            let mut guard = self.ics.readable().await?;
++            let read = guard.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), &mut self.buf)?));
++            match read {
++                Ok(Ok(n)) => {
++                    for rec in records(&self.buf[..n]) {
++                        if let Some((bytes, rssi)) = parse_ics_record(rec) {
++                            self.pending.push_back(Received {
++                                bytes,
++                                rssi: Some(rssi),
++                            });
++                        }
++                    }
++                }
++                Ok(Err(e)) => {
++                    return Err(io::Error::new(
++                        e.kind(),
++                        format!("{ICS_DEVICE} failed: {e}"),
++                    ));
++                }
++                Err(_would_block) => {}
++            }
++        }
++    }
++
++    fn send(&mut self, frame: Frame) -> Result<(), Frame> {
++        // The firmware picks the rate, and builds the TX descriptor.
++        let mut a = Attrs::new();
++        a.u32(ATTR_IFINDEX, self.ifindex)
++            .u32(ATTR_VENDOR_ID, VENDOR_MTK)
++            .u32(ATTR_VENDOR_SUBCMD, SUBCMD_INJECT_FRAME)
++            .bytes(ATTR_VENDOR_DATA, &frame.bytes);
++        match self.genl.request(CMD_VENDOR, 0, &a) {
++            Ok(_) => Ok(()),
++            Err(e) if e.raw_os_error() == Some(nix::libc::ENOBUFS) => Err(frame),
++            Err(e) => {
++                tracing::debug!("couldn't inject a frame: {e}");
++                Ok(())
++            }
++        }
++    }
++}
++
++/// What one `read` of the sniffer holds, as records. Today a read holds
++/// one, so that is the whole of it; a format with several per read changes
++/// only this.
++fn records(read: &[u8]) -> impl Iterator<Item = &[u8]> {
++    std::iter::once(read).filter(|r| !r.is_empty())
++}
++
++/// One MediaTek ICS record as the 802.11 frame in it, from the MAC header
++/// on without the FCS, and the RSSI it was heard at in dBm; `None` for a
++/// record that holds no frame (a log line, a PHY report) or one that can't
++/// be read.
++///
++/// The record format is not decoded yet, so for now every record is skipped
++/// and nothing is received. This is the one place that changes when it is.
++fn parse_ics_record(rec: &[u8]) -> Option<(Vec<u8>, i8)> {
++    let _ = rec;
++    None
++}
++
++/// Turns the firmware's sniffer on for `iface` and opens its device,
++/// non-blocking.
++fn open_sniffer(iface: &str) -> io::Result<OwnedFd> {
++    use nix::fcntl::{OFlag, open};
++    use nix::libc;
++    use nix::sys::stat::Mode;
++
++    // struct priv_driver_cmd_s { char buf[512]; int used_len; int total_len; }
++    let mut cmd = [0u8; PRIV_CMD_SIZE + 8];
++    cmd[..SNIFFER_ON.len()].copy_from_slice(SNIFFER_ON.as_bytes());
++    cmd[PRIV_CMD_SIZE + 4..].copy_from_slice(&(PRIV_CMD_SIZE as i32).to_ne_bytes());
++    // struct ifreq: the name, then ifr_data.
++    let mut ifreq = [0u8; 40];
++    let name = iface.as_bytes();
++    if name.len() >= libc::IFNAMSIZ {
++        return Err(io::Error::other(format!(
++            "{iface}: too long for an interface"
++        )));
++    }
++    ifreq[..name.len()].copy_from_slice(name);
++    let data = cmd.as_mut_ptr() as usize;
++    ifreq[16..16 + size_of::<usize>()].copy_from_slice(&data.to_ne_bytes());
++    let sock = nix::sys::socket::socket(
++        nix::sys::socket::AddressFamily::Inet,
++        nix::sys::socket::SockType::Datagram,
++        nix::sys::socket::SockFlag::SOCK_CLOEXEC,
++        None,
++    )?;
++    #[allow(unsafe_code)]
++    // SAFETY: the driver copies a struct priv_driver_cmd_s in and out of
++    // `ifr_data`, which points at `cmd`, as big as that struct and alive
++    // through the call. Its reply says "Error executing command" though
++    // the sniffer starts, so the result is ignored.
++    let r = unsafe { libc::ioctl(sock.as_raw_fd(), SIOCDEVPRIVATE_1 as _, ifreq.as_mut_ptr()) };
++    if r < 0 {
++        tracing::debug!("SNIFFER: {}", io::Error::last_os_error());
++    }
++
++    let fd = open(
++        ICS_DEVICE,
++        OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
++        Mode::empty(),
++    )
++    .map_err(|e| io::Error::other(format!("{ICS_DEVICE}: {e}")))?;
++    for (request, value) in [(ICS_SET_LEVEL, 1), (ICS_ON_OFF, 1)] {
++        #[allow(unsafe_code)]
++        // SAFETY: both ioctls take their argument by value.
++        let r = unsafe { libc::ioctl(fd.as_raw_fd(), request as _, value as libc::c_ulong) };
++        if r < 0 {
++            return Err(io::Error::other(format!(
++                "{ICS_DEVICE}: {}",
++                io::Error::last_os_error()
++            )));
++        }
++    }
++    Ok(fd)
++}
++
++/// The MediaTek backend: owly-awdl on the station's own channel.
++pub struct Mediatek {
++    live: Option<Live>,
++}
++
++struct Live {
++    node: Native,
++    supervisor: JoinHandle<()>,
++    stop: watch::Sender<bool>,
++}
++
++impl Mediatek {
++    pub fn new() -> Self {
++        Mediatek { live: None }
++    }
++
++    async fn start(&mut self) -> Result<Link, Error> {
++        if self.live.is_some() {
++            return Err(Error::not_now("The radio is already up."));
++        }
++        // The file as it is now, not as it was when owlyd started.
++        let cfg = RadioConfig::load(std::path::Path::new(CONFIG))
++            .map_err(|e| Error::no_radio(format!("Owly's radio settings can't be read: {e}")))?;
++        let station = cfg.station.clone().unwrap_or_else(|| STATION.into());
++        let (peers_tx, peers) = watch::channel(Vec::new());
++        let (state_tx, state) = watch::channel(LinkState::Up);
++        let (stop, mut stopped) = watch::channel(false);
++        let (node, mac) = {
++            let station = station.clone();
++            tokio::task::spawn_blocking(move || start_node(&station, &cfg, peers_tx))
++                .await
++                .map_err(|e| Error::no_radio(e.to_string()))??
++        };
++        let index = node.index;
++        let mut failed = node.failed();
++        let supervisor = tokio::spawn(async move {
++            loop {
++                tokio::select! {
++                    _ = stopped.changed() => break,
++                    Ok(()) = failed.changed() => {
++                        if let Some(why) = failed.borrow_and_update().clone() {
++                            tracing::warn!("link lost: {why}");
++                            state_tx.send_if_modified(|s| {
++                                let first = *s == LinkState::Up;
++                                if first {
++                                    *s = LinkState::Lost(why);
++                                }
++                                first
++                            });
++                        }
++                    }
++                }
++            }
++        });
++        self.live = Some(Live {
++            node,
++            supervisor,
++            stop,
++        });
++        tracing::info!("shared mode up on {station}");
++        Ok(Link {
++            name: AWDL_IFACE.into(),
++            index,
++            mac,
++            addr: mac.link_local(),
++            announce: Some(Announce::SHARED),
++            peers,
++            state,
++        })
++    }
++
++    async fn stop(&mut self) {
++        if let Some(live) = self.live.take() {
++            let _ = live.stop.send(true);
++            let _ = tokio::task::spawn_blocking(move || live.node.stop()).await;
++            let _ = live.supervisor.await;
++        }
++    }
++}
++
++impl Default for Mediatek {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// Waits for the station to have a channel AWDL can share, then starts
++/// the node on it. Blocking.
++fn start_node(
++    station: &str,
++    cfg: &RadioConfig,
++    peers: watch::Sender<Vec<owly_awdl::PeerInfo>>,
++) -> Result<(Native, crate::radio::MacAddr), Error> {
++    let ops = System;
++    let mut freq = None;
++    for _ in 0..15 {
++        freq = ops.link_freq(station);
++        if freq.is_some() {
++            break;
++        }
++        std::thread::sleep(Duration::from_secs(1));
++    }
++    let Some(freq) = freq else {
++        return Err(Error::not_now(
++            "Wi-Fi isn't connected, and AirDrop shares its channel. Connect to Wi-Fi and try again.",
++        ));
++    };
++    // Shared placement works on any AP channel an Apple peer also uses (it adds its own AP
++    // channel to its sequence); a social channel additionally catches peers on other networks.
++    let channel = owly_awdl::channel::Channel::from_freq_mhz(freq)
++        .map(|c| c.0)
++        .ok_or_else(|| Error::not_now(crate::probe::wrong_channel(freq)))?;
++    if social_channel(freq).is_none() {
++        tracing::info!("channel {channel} isn't social: only peers on the same network will meet us");
++    }
++    let mac = ops
++        .mac(station)
++        .ok_or_else(|| Error::no_radio(format!("{station} has no MAC address.")))?;
++    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
++        .map(|h| h.trim().to_string())
++        .ok()
++        .filter(|h| !h.is_empty())
++        .unwrap_or_else(|| "owly".into());
++    let radio = RadioConstraints {
++        channel: Channel(channel),
++        presence: Presence::Share,
++    };
++    let mut awdl = Config::new(mac, &name, radio);
++    if let Some(rate) = cfg.tx_rate.as_deref().and_then(owly_awdl::TxRate::parse) {
++        awdl.rate = rate;
++    }
++    awdl.accept_addba = cfg.aggregation.unwrap_or(false);
++    awdl.amsdu = cfg.tx_amsdu;
++    // The vendor command takes frames up to 2048 bytes.
++    awdl.max_frame = 2048;
++    let rtnl = Rtnl::open().map_err(|e| Error::no_radio(format!("Couldn't start AWDL: {e}")))?;
++    let iface = station.to_string();
++    let node = Native::start_with(
++        move || MediatekAir::open(&iface),
++        AWDL_IFACE,
++        awdl,
++        peers,
++        rtnl,
++    )
++    .map_err(|e| Error::no_radio(format!("Couldn't start AWDL: {e}")))?;
++    Ok((node, mac))
++}
++
++impl Backend for Mediatek {
++    async fn up(&mut self) -> Result<Link, Error> {
++        self.start().await
++    }
++
++    async fn down(&mut self) -> Result<(), Error> {
++        self.stop().await;
++        Ok(())
++    }
++
++    async fn recover(&mut self) -> Result<(), Error> {
++        // Nothing is changed outside the process, so nothing is left.
++        Ok(())
++    }
++}
++
++/// What the radio can do here, for `Probe()`: needs no root.
++pub fn probe(station: &str) -> Capabilities {
++    let ops = System;
++    let mut caps = Capabilities::none();
++    caps.station = Some(station.into());
++    caps.driver = Some("mediatek-gen4m".into());
++    if !ops.exists(station) {
++        caps.missing.push(missing(
++            "hardware",
++            format!("There is no interface {station}."),
++        ));
++        return caps;
++    }
++    caps.hardware = true;
++    caps.status = Some(Status::Untested);
++    caps.mode = Some(Mode::Shared);
++    if !std::path::Path::new(ICS_DEVICE).exists() {
++        caps.missing.push(missing(
++            "backend",
++            format!("{ICS_DEVICE} is missing: the firmware's sniffer isn't there."),
++        ));
++    }
++    match ops.link_freq(station) {
++        Some(freq) => match owly_awdl::channel::Channel::from_freq_mhz(freq).map(|c| c.0) {
++            Some(c) => caps.channel = Some(c),
++            None => caps
++                .missing
++                .push(missing("radio", crate::probe::wrong_channel(freq))),
++        },
++        None => caps.missing.push(missing(
++            "radio",
++            "Wi-Fi isn't connected, and AirDrop shares its channel.",
++        )),
++    }
++    caps
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn an_unparsed_record_gives_no_frame() {
++        assert!(parse_ics_record(&[0; 64]).is_none());
++        assert_eq!(records(&[1, 2, 3]).count(), 1);
++        assert_eq!(records(&[]).count(), 0);
++    }
++
++    #[test]
++    fn a_vendor_command_carries_the_frame() {
++        let mut a = Attrs::new();
++        a.u32(ATTR_VENDOR_ID, VENDOR_MTK)
++            .bytes(ATTR_VENDOR_DATA, &[0xd0; 24]);
++        let got: Vec<_> = crate::netlink::attrs(&a.0).collect();
++        assert_eq!(crate::netlink::as_u32(got[0].1), Some(0xce7));
++        assert_eq!(got[1].1.len(), 24);
++    }
++}
+diff --git a/crates/owly-radio/src/native.rs b/crates/owly-radio/src/native.rs
+index 02dac1c..474a6ee 100644
+--- a/crates/owly-radio/src/native.rs
++++ b/crates/owly-radio/src/native.rs
+@@ -59,6 +59,29 @@ impl Native {
+         cfg.max_frame = monitor_mtu.saturating_sub(RADIOTAP_MAX).max(1500);
+ 
+         let air = packet_socket(monitor_index, false)?;
++        Native::start_with(
++            move || {
++                Ok(Monitor {
++                    fd: register(air)?,
++                    buf: vec![0; 16 * 1024],
++                })
++            },
++            tap,
++            cfg,
++            peers,
++            rtnl,
++        )
++    }
++
++    /// Makes `tap` and starts a node with `cfg` on the `Air` that `open_air`
++    /// makes on the node's thread, publishing its valid peers on `peers`.
++    pub(crate) fn start_with<A: Air + 'static>(
++        open_air: impl FnOnce() -> io::Result<A> + Send + 'static,
++        tap: &str,
++        cfg: Config,
++        peers: watch::Sender<Vec<PeerInfo>>,
++        mut rtnl: Rtnl,
++    ) -> io::Result<Native> {
+         let tap_fd = open_tap(tap)?;
+         let index = if_index(tap)?;
+         // No address of the kernel's own beside ours.
+@@ -74,10 +97,7 @@ impl Native {
+         let running = driver::spawn(
+             cfg,
+             move || {
+-                let monitor = Monitor {
+-                    fd: register(air)?,
+-                    buf: vec![0; 16 * 1024],
+-                };
++                let air = open_air()?;
+                 let tap = Tap {
+                     fd: register(tap_fd)?,
+                     name,
+@@ -85,7 +105,7 @@ impl Native {
+                     rtnl,
+                     buf: vec![0; 16 * 1024],
+                 };
+-                Ok((monitor, tap))
++                Ok((air, tap))
+             },
+             peers,
+         )?;
+@@ -201,14 +221,14 @@ impl Netif for Tap {
+ }
+ 
+ /// Registers a descriptor with the current runtime.
+-fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
++pub(crate) fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+     #[allow(unsafe_code)]
+     // SAFETY: an OwnedFd is open and stays the same descriptor until the
+     // AsyncFd, which owns it, is dropped.
+     unsafe { AsyncFd::register(fd) }.map_err(|e| io::Error::other(e.to_string()))
+ }
+ 
+-fn if_index(name: &str) -> io::Result<u32> {
++pub(crate) fn if_index(name: &str) -> io::Result<u32> {
+     nix::net::if_::if_nametoindex(name).map_err(|e| io::Error::other(format!("{name}: {e}")))
+ }
+ 
+diff --git a/crates/owlyd/src/main.rs b/crates/owlyd/src/main.rs
+index 4f87657..3ffb335 100644
+--- a/crates/owlyd/src/main.rs
++++ b/crates/owlyd/src/main.rs
+@@ -11,16 +11,20 @@
+ //! owlyd left from the recovery journal in its run directory (`/run/owly`,
+ //! or `--run-dir`).
+ //!
+-//! It serves the injection backend ([`owly_radio::injection`]), set up as
++//! It serves the MediaTek backend ([`owly_radio::mediatek`]) when radio.toml
++//! says `backend = "mediatek"`, else the injection backend ([`owly_radio::injection`]), set up as
+ //! `/etc/owly/radio.toml` says. `--fake ROOT` serves [`owly_radio::fake`]
+ //! instead, with its fake `awdl0` under ROOT, trusting every caller: for
+ //! testing what runs on top. `--bus` serves on a bus other than the system
+ //! bus.
+ 
++use std::path::Path;
+ use std::process::ExitCode;
+ 
++use owly_radio::config::{CONFIG, Config};
+ use owly_radio::fake::{self, Fake};
+ use owly_radio::injection::Injection;
++use owly_radio::mediatek::{self, Mediatek};
+ use owly_radio::rundir::{RUN_DIR, RunDir};
+ use owlyd::service::{self, Options};
+ 
+@@ -76,6 +80,19 @@ fn main() -> ExitCode {
+                 shutdown(),
+             ))
+         }
++        None if mediatek() => {
++            let station = Config::load(Path::new(CONFIG))
++                .ok()
++                .and_then(|c| c.station)
++                .unwrap_or_else(|| mediatek::STATION.into());
++            let options = Options { bus, polkit: true };
++            rt.block_on(service::serve(
++                Mediatek::new(),
++                move || mediatek::probe(&station),
++                options,
++                shutdown(),
++            ))
++        }
+         None => {
+             let run = RunDir::new(run_dir.unwrap_or_else(|| RUN_DIR.into()));
+             let backend = match Injection::from_config(run.clone()) {
+@@ -101,6 +118,16 @@ fn main() -> ExitCode {
+     }
+ }
+ 
++/// Whether `/etc/owly/radio.toml` selects the MediaTek backend.
++fn mediatek() -> bool {
++    Config::load(Path::new(CONFIG))
++        .and_then(|c| c.mediatek())
++        .unwrap_or_else(|e| {
++            tracing::error!("{e}");
++            false
++        })
++}
++
+ /// SIGTERM or SIGINT.
+ async fn shutdown() {
+     use tokio::signal::unix::{SignalKind, signal};

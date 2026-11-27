@@ -1,0 +1,1036 @@
+--- /dev/null
++++ b/include/nic/awdl_amsdu.h
+@@ -0,0 +1,258 @@
++/* Pure parser for an untranslated QoS A-MSDU addressed to our own station.
++ * No kernel dependencies, so the driver and the host tests
++ * (addons/airdrop/kernel/tests) compile the same code.
++ *
++ * The caller hands in the 802.11 MPDU exactly as the RX descriptor describes
++ * it: (frame, len) = (pvHeader, u2PacketLen), no FCS, cipher header and MIC
++ * already stripped by hardware. Nothing here reads outside frame[0..len).
++ *
++ * All lengths and offsets are uint32_t. len is bounded by the RX buffer and a
++ * sub-frame length is a 16-bit field, so no sum can wrap. Every bound test has
++ * the form "needed > remaining" with remaining = len - pos and pos <= len.
++ */
++#ifndef _AWDL_AMSDU_H
++#define _AWDL_AMSDU_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#include <linux/string.h>
++#else
++#include <stdbool.h>
++#include <stdint.h>
++#include <string.h>
++#endif
++
++/* Reject reasons. Functions return 0 (or 1) on success and -reason on reject. */
++enum {
++	AWDL_AMSDU_OK,
++	AWDL_AMSDU_REJ_SHORT,	/* shorter than header + one sub-frame header */
++	AWDL_AMSDU_REJ_FC,	/* not protocol 0 / type data / subtype QoS Data */
++	AWDL_AMSDU_REJ_DS,	/* not FromDS=1, ToDS=0 */
++	AWDL_AMSDU_REJ_FRAG,	/* More Fragments set or fragment number != 0 */
++	AWDL_AMSDU_REJ_HDRLEN,	/* descriptor header length != derived length */
++	AWDL_AMSDU_REJ_NOAMSDU,	/* QoS control A-MSDU Present bit clear */
++	AWDL_AMSDU_REJ_TID,	/* QoS TID != descriptor TID */
++	AWDL_AMSDU_REJ_RA,	/* address 1 is not our own (unicast) MAC */
++	AWDL_AMSDU_REJ_TA,	/* address 2 is not the BSSID of our AP */
++	AWDL_AMSDU_REJ_PROT,	/* Protected bit disagrees with the BSS */
++	AWDL_AMSDU_REJ_DA,	/* first sub-frame DA is not our own MAC */
++	AWDL_AMSDU_REJ_SUBHDR,	/* fewer than 14 bytes for DA/SA/length */
++	AWDL_AMSDU_REJ_SUBLEN,	/* MSDU length 0, > 2304 or past the end */
++	AWDL_AMSDU_REJ_TRAIL,	/* stray bytes after the last sub-frame */
++	AWDL_AMSDU_REJ_COUNT,	/* more than AWDL_AMSDU_MAX_SUB sub-frames */
++	AWDL_AMSDU_REJ_ROOM,	/* converted frame would not fit the RX buffer */
++	AWDL_AMSDU_REJ_NUM
++};
++
++#define AWDL_AMSDU_MAX_SUB	64
++#define AWDL_AMSDU_MAX_MSDU	2304
++#define AWDL_AMSDU_QOS_HDR	26	/* 24 + QoS control */
++#define AWDL_AMSDU_SUB_HDR	14	/* DA + SA + length */
++/* Converted view: a 16-byte group-4 block, then 2 bytes so that the IP header
++ * behind the 14-byte Ethernet header is 4-aligned, as in translated frames.
++ */
++#define AWDL_AMSDU_G4_LEN	16
++#define AWDL_AMSDU_ETH_OFF	18
++
++struct awdl_amsdu_hdr {
++	uint16_t fc;
++	uint16_t seq_ctrl;
++	uint16_t qos;
++	uint32_t htc;
++	uint32_t hdrlen;
++	uint8_t ta[6];
++};
++
++struct awdl_amsdu_sub {
++	uint32_t off;		/* sub-frame header (DA) offset inside frame */
++	uint32_t eth_len;	/* length of the Ethernet frame to produce */
++	uint8_t snap;		/* 1: LLC/SNAP removed, ethertype kept */
++};
++
++static inline uint16_t awdl_amsdu_le16(const uint8_t *p)
++{
++	return (uint16_t)(p[0] | (p[1] << 8));
++}
++
++static inline bool awdl_amsdu_mac_eq(const uint8_t *a, const uint8_t *b)
++{
++	return !((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) |
++		 (a[3] ^ b[3]) | (a[4] ^ b[4]) | (a[5] ^ b[5]));
++}
++
++/* Offset of the synthesized group-4 block for a header at hdr_off. */
++static inline uint32_t awdl_amsdu_g4_off(uint32_t hdr_off)
++{
++	return (hdr_off + 3) & ~3u;
++}
++
++/* Payload format of sub-frame i of n (RX_PAYLOAD_FORMAT_*: MSDU 0, LAST 1,
++ * MIDDLE 2, FIRST 3).
++ */
++static inline uint8_t awdl_amsdu_pf(uint32_t i, uint32_t n)
++{
++	return n == 1 ? 0 : i == 0 ? 3 : i == n - 1 ? 1 : 2;
++}
++
++/* Cheap pre-filter used only for counting: an untranslated QoS Data frame to
++ * our own MAC with the A-MSDU Present bit. Not an acceptance decision.
++ */
++static inline bool awdl_amsdu_candidate(const uint8_t *frame, uint32_t len,
++	const uint8_t *own)
++{
++	return len >= AWDL_AMSDU_QOS_HDR &&
++		(awdl_amsdu_le16(frame) & 0x00fc) == 0x0088 &&
++		awdl_amsdu_mac_eq(frame + 4, own) &&
++		(awdl_amsdu_le16(frame + 24) & 0x0080);
++}
++
++/* Validate the 802.11 header. rxd_hdrlen and rxd_tid come from the RX
++ * descriptor; own/bssid from the BSS; expect_protected from its security.
++ */
++static inline int awdl_amsdu_head(const uint8_t *frame, uint32_t len,
++	uint32_t rxd_hdrlen, uint8_t rxd_tid, const uint8_t *own,
++	const uint8_t *bssid, bool expect_protected, struct awdl_amsdu_hdr *hdr)
++{
++	uint32_t hdrlen;
++	uint16_t fc, seq, qos;
++
++	if (len < AWDL_AMSDU_QOS_HDR + AWDL_AMSDU_SUB_HDR)
++		return -AWDL_AMSDU_REJ_SHORT;
++	fc = awdl_amsdu_le16(frame);
++	/* protocol version 0, type data, subtype exactly QoS Data */
++	if ((fc & 0x0003) || (fc & 0x00fc) != 0x0088)
++		return -AWDL_AMSDU_REJ_FC;
++	if ((fc & 0x0300) != 0x0200)
++		return -AWDL_AMSDU_REJ_DS;
++	seq = awdl_amsdu_le16(frame + 22);
++	if ((fc & 0x0400) || (seq & 0x000f))
++		return -AWDL_AMSDU_REJ_FRAG;
++	hdrlen = AWDL_AMSDU_QOS_HDR + ((fc & 0x8000) ? 4 : 0);
++	if (hdrlen != rxd_hdrlen)
++		return -AWDL_AMSDU_REJ_HDRLEN;
++	if (len < hdrlen + AWDL_AMSDU_SUB_HDR)
++		return -AWDL_AMSDU_REJ_SHORT;
++	qos = awdl_amsdu_le16(frame + 24);
++	if (!(qos & 0x0080))
++		return -AWDL_AMSDU_REJ_NOAMSDU;
++	if ((qos & 0x000f) != rxd_tid)
++		return -AWDL_AMSDU_REJ_TID;
++	if ((frame[4] & 1) || !awdl_amsdu_mac_eq(frame + 4, own))
++		return -AWDL_AMSDU_REJ_RA;
++	if (!awdl_amsdu_mac_eq(frame + 10, bssid))
++		return -AWDL_AMSDU_REJ_TA;
++	if (!(fc & 0x4000) != !expect_protected)
++		return -AWDL_AMSDU_REJ_PROT;
++	hdr->fc = fc;
++	hdr->seq_ctrl = seq;
++	hdr->qos = qos;
++	hdr->htc = (fc & 0x8000) ? (uint32_t)frame[26] |
++		((uint32_t)frame[27] << 8) | ((uint32_t)frame[28] << 16) |
++		((uint32_t)frame[29] << 24) : 0;
++	hdr->hdrlen = hdrlen;
++	memcpy(hdr->ta, frame + 10, 6);
++	return 0;
++}
++
++/* One step of the sub-frame chain. *pos starts at the 802.11 header length
++ * and must be <= len. Returns 1 and fills *sub (advancing *pos), 0 at a clean
++ * end, or a negative reject. Each successful step consumes at least 15 bytes.
++ */
++static inline int awdl_amsdu_next(const uint8_t *frame, uint32_t len,
++	uint32_t *pos, struct awdl_amsdu_sub *sub)
++{
++	uint32_t remaining, msdu_len, sub_len, pad;
++	const uint8_t *p;
++
++	if (*pos > len)
++		return -AWDL_AMSDU_REJ_SUBHDR;
++	remaining = len - *pos;
++	if (!remaining)
++		return 0;
++	if (remaining < AWDL_AMSDU_SUB_HDR)
++		return -AWDL_AMSDU_REJ_SUBHDR;
++	p = frame + *pos;
++	msdu_len = ((uint32_t)p[12] << 8) | p[13];
++	if (msdu_len < 1 || msdu_len > AWDL_AMSDU_MAX_MSDU)
++		return -AWDL_AMSDU_REJ_SUBLEN;
++	sub_len = AWDL_AMSDU_SUB_HDR + msdu_len;
++	if (sub_len > remaining)
++		return -AWDL_AMSDU_REJ_SUBLEN;
++	sub->off = *pos;
++	sub->snap = 0;
++	sub->eth_len = sub_len;
++	/* Same rule as the kernel's own A-MSDU code: RFC 1042 (except AARP and
++	 * IPX) or the bridge-tunnel header becomes an Ethernet II frame; all
++	 * else stays an 802.3 length frame.
++	 */
++	if (msdu_len >= 8 && p[14] == 0xaa && p[15] == 0xaa && p[16] == 0x03 &&
++	    p[17] == 0x00 && p[18] == 0x00) {
++		uint16_t proto = (uint16_t)((p[20] << 8) | p[21]);
++
++		if ((p[19] == 0x00 && proto != 0x80f3 && proto != 0x8137) ||
++		    p[19] == 0xf8) {
++			sub->snap = 1;
++			sub->eth_len = sub_len - 8;
++		}
++	}
++	pad = (4 - (sub_len & 3)) & 3;
++	if (remaining - sub_len <= pad)
++		*pos = len;	/* last sub-frame, 0..3 bytes of padding */
++	else
++		*pos += sub_len + pad;
++	return 1;
++}
++
++/* Validate the whole chain before anything is modified. dst_room is the
++ * largest Ethernet frame the destination can hold. *count gets 1..64.
++ */
++static inline int awdl_amsdu_scan(const uint8_t *frame, uint32_t len,
++	const struct awdl_amsdu_hdr *hdr, const uint8_t *own, uint32_t dst_room,
++	uint32_t *count)
++{
++	struct awdl_amsdu_sub sub;
++	uint32_t pos = hdr->hdrlen, n = 0;
++	int r;
++
++	*count = 0;
++	for (;;) {
++		r = awdl_amsdu_next(frame, len, &pos, &sub);
++		if (r < 0)
++			return (n && r == -AWDL_AMSDU_REJ_SUBHDR) ?
++				-AWDL_AMSDU_REJ_TRAIL : r;
++		if (!r)
++			break;
++		if (n == AWDL_AMSDU_MAX_SUB)
++			return -AWDL_AMSDU_REJ_COUNT;
++		/* Blocks the spoofed shape whose "first DA" is an LLC/SNAP
++		 * header; qmAmsduValidation applies the same rule later.
++		 */
++		if (!n && !awdl_amsdu_mac_eq(frame + sub.off, own))
++			return -AWDL_AMSDU_REJ_DA;
++		if (sub.eth_len > dst_room)
++			return -AWDL_AMSDU_REJ_ROOM;
++		n++;
++	}
++	if (!n)
++		return -AWDL_AMSDU_REJ_SUBHDR;
++	*count = n;
++	return 0;
++}
++
++/* Write the Ethernet frame of one sub-frame: DA, SA, then the SNAP ethertype
++ * or the 802.3 length, then the payload. dst may lie in the same buffer as
++ * long as it is not above the sub-frame it converts (memmove, low to high).
++ */
++static inline void awdl_amsdu_emit(uint8_t *dst, const uint8_t *src_frame,
++	const struct awdl_amsdu_sub *sub)
++{
++	const uint8_t *s = src_frame + sub->off;
++
++	memmove(dst, s, 12);
++	if (sub->snap)
++		memmove(dst + 12, s + 20, sub->eth_len - 12);
++	else
++		memmove(dst + 12, s + 12, sub->eth_len - 12);
++}
++
++#endif /* _AWDL_AMSDU_H */
+--- a/include/nic/awdl_census.h
++++ b/include/nic/awdl_census.h
+@@ -142,4 +142,61 @@
+ 	awdl_put16(body + 250, rxd_size);
+ }
+ 
++/* Raw A-MSDU handling counters (patch 0029), one epoch like the census.
++ * A "candidate" is an untranslated QoS Data frame to our own MAC with the
++ * A-MSDU Present bit. Every candidate that reaches the data path ends in
++ * exactly one of: SANITY_*, MODE_OFF, GATE_*, PARSE_*, NORFB, OK.
++ * The order is the 0xa009 wire order; append only.
++ */
++enum {
++	AWDL_AMSDU_C_SEEN,		/* candidates counted at the census */
++	AWDL_AMSDU_C_SANITY_CIPHER,	/* dropped by sanity: cipher mismatch */
++	AWDL_AMSDU_C_SANITY_FCS,
++	AWDL_AMSDU_C_SANITY_ICV,
++	AWDL_AMSDU_C_SANITY_OTHER,
++	AWDL_AMSDU_C_MODE_OFF,		/* epoch active, handler not enabled */
++	AWDL_AMSDU_C_GATE_DESC,		/* descriptor fields */
++	AWDL_AMSDU_C_GATE_INTEGRITY,	/* FCS/ICV/cipher flags */
++	AWDL_AMSDU_C_GATE_STA,		/* station record / WLAN index */
++	AWDL_AMSDU_C_GATE_BSS,		/* not our connected AIS infra BSS */
++	AWDL_AMSDU_C_GATE_SEC,		/* key / cipher suite */
++	AWDL_AMSDU_C_GATE_SPAN,		/* header outside the RX buffer */
++	AWDL_AMSDU_C_PARSE,		/* + (AWDL_AMSDU_REJ_* - 1), 16 slots */
++	AWDL_AMSDU_C_NORFB = AWDL_AMSDU_C_PARSE + 16,
++	AWDL_AMSDU_C_OK,		/* MPDUs converted */
++	AWDL_AMSDU_C_MSDU_OUT,		/* sub-frames handed to the normal path */
++	AWDL_AMSDU_C_SNAP,
++	AWDL_AMSDU_C_NONSNAP,
++	AWDL_AMSDU_C_MAX_SUB,		/* largest sub-frame count (not a sum) */
++	AWDL_AMSDU_C_DST_HOST,		/* marked sub-frames indicated to host */
++	AWDL_AMSDU_C_DST_NULL,		/* marked sub-frames dropped (dup etc.) */
++	AWDL_AMSDU_C_SEG_FIRST_OWN,	/* skipped first segment, RA is ours */
++	AWDL_AMSDU_C_SEG_FIRST_OTHER,
++	AWDL_AMSDU_C_SEG_FIRST_UNK,	/* skipped first segment, unreadable */
++	AWDL_AMSDU_C_NUM
++};
++
++#define AWDL_A009_BODY (16 + 4 * AWDL_AMSDU_C_NUM)
++/* 0xa009 body layout (little endian), shared with tools/decode-awdl-census.py:
++ *  [0] version 1   [1] end flag   [2] handler enabled   [3] counter count
++ *  [4..7] epoch    [8..15] boottime ns   [16..] counter[AWDL_AMSDU_C_NUM] u32
++ */
++static inline void awdl_pack_a009(uint8_t *body, uint8_t end, uint8_t enabled,
++	uint32_t epoch, uint64_t boottime_ns,
++	const uint32_t counter[AWDL_AMSDU_C_NUM])
++{
++	uint32_t i;
++
++	for (i = 0; i < AWDL_A009_BODY; i++)
++		body[i] = 0;
++	body[0] = 1;
++	body[1] = end;
++	body[2] = enabled;
++	body[3] = AWDL_AMSDU_C_NUM;
++	awdl_put32(body + 4, epoch);
++	awdl_put64(body + 8, boottime_ns);
++	for (i = 0; i < AWDL_AMSDU_C_NUM; i++)
++		awdl_put32(body + 16 + 4 * i, counter[i]);
++}
++
+ #endif /* _AWDL_CENSUS_H */
+--- a/include/nic/nic_rx.h
++++ b/include/nic/nic_rx.h
+@@ -1050,6 +1050,11 @@
+ #if CFG_SUPPORT_WED_PROXY
+ 	struct WED_RX_INFO *prWedRxInfo;
+ #endif
++
++	/* Observation marker: sub-frame produced by nicRxAwdlRawAmsdu(). Lies
++	 * in the range nicRxSetupRFB() zeroes; no receive decision reads it.
++	 */
++	u_int8_t fgAwdlSub;
+ };
+ 
+ #if CFG_TCP_IP_CHKSUM_OFFLOAD
+@@ -1913,6 +1918,18 @@
+ int nicRxAwdlCensusStart(struct ADAPTER *ad, const uint8_t *own,
+ 	const uint8_t *bssid, uint8_t lease_s);
+ void nicRxAwdlCensusStop(struct ADAPTER *ad);
++/* Raw A-MSDU handling while the RF monitor role is active (patch 0029).
++ * Set: the role's owner enables (on != 0) or disables the handler.
++ * RawAmsdu: converts an untranslated own-station QoS A-MSDU into translated
++ * sub-frames; returns the extra sub-frame RFBs (NULL-terminated list) or NULL.
++ * On NULL the RFB and its buffer are untouched unless fgAwdlSub is set.
++ * The remaining calls only count.
++ */
++void nicRxAwdlRawAmsduSet(struct ADAPTER *ad, uint8_t on);
++struct SW_RFB *nicRxAwdlRawAmsdu(struct ADAPTER *ad, struct SW_RFB *rfb);
++void nicRxAwdlAmsduSanity(struct ADAPTER *ad, struct SW_RFB *rfb);
++void nicRxAwdlAmsduDst(struct SW_RFB *rfb, uint8_t null);
++void nicRxAwdlSegNote(struct ADAPTER *ad, struct SW_RFB *rfb, uint32_t len);
+ void nicRxAwdlEvent(struct ADAPTER *ad, uint8_t ucEvent, uint8_t ucChannel,
+ 	uint8_t ucBand, uint16_t u2DwellMs);
+ #endif
+--- a/nic/nic_rx.c
++++ b/nic/nic_rx.c
+@@ -24,6 +24,16 @@
+ #include "que_mgt.h"
+ #include "wnm.h"
+ #include "awdl_census.h"
++#include "awdl_amsdu.h"
++/* The sub-frame loop in nicRxProcessDataPacket cannot coexist with the early
++ * return of the SYSDVT block there, so the raw A-MSDU handler is compiled out
++ * together with it.
++ */
++#if CFG_SUPPORT_ICS && !CFG_SUPPORT_WIFI_SYSDVT
++#define AWDL_RAW_AMSDU 1
++#else
++#define AWDL_RAW_AMSDU 0
++#endif
+ #if CFG_SUPPORT_NAN
+ #include "nan_data_engine.h"
+ #endif
+@@ -2003,6 +2013,7 @@
+ 		case RX_PKT_DESTINATION_HOST:
+ #if CFG_SUPPORT_ICS
+ 			nicRxAwdlProbe(prAdapter, prRetSwRfb, 2);
++			nicRxAwdlAmsduDst(prRetSwRfb, 0);
+ #endif
+ 			ret = nicRxProcessPacketToHost(prAdapter,
+ 					prRetSwRfb);
+@@ -2037,6 +2048,7 @@
+ 		case RX_PKT_DESTINATION_NULL:
+ #if CFG_SUPPORT_ICS
+ 			nicRxAwdlProbe(prAdapter, prRetSwRfb, 3);
++			nicRxAwdlAmsduDst(prRetSwRfb, 1);
+ #endif
+ 			nicRxReturnRFB(prAdapter, prRetSwRfb);
+ 			RX_INC_CNT(prRxCtrl,
+@@ -2213,6 +2225,14 @@
+  */
+ static bool awdl_census_only;
+ static unsigned long awdl_census_deadline;
++/* Raw A-MSDU handling (AWDL_AMSDU_C_*): same lock-free, per-epoch rules.
++ * awdl_amsdu_owner is the adapter whose RF monitor role enabled the handler.
++ */
++#define AWDL_AMSDU_LOG_MAX 64
++static atomic_t awdlAmsdu[AWDL_AMSDU_C_NUM];
++static atomic_t awdlAmsduLogged;
++static struct ADAPTER *awdl_amsdu_owner;
++static bool awdl_amsdu_cand(struct ADAPTER *ad, struct SW_RFB *rfb);
+ 
+ static_assert(AWDL_NOTE_NUM == AWDL_NOTE_COUNT, "census note count");
+ 
+@@ -2232,6 +2252,9 @@
+ 	for (i = 0; i < AWDL_NOTE_NUM; i++)
+ 		atomic_set(&awdlNote[i], 0);
+ 	atomic_set(&awdlCensusLogged, 0);
++	for (i = 0; i < AWDL_AMSDU_C_NUM; i++)
++		atomic_set(&awdlAmsdu[i], 0);
++	atomic_set(&awdlAmsduLogged, 0);
+ }
+ 
+ void nicRxAwdlNote(uint8_t kind)
+@@ -2258,6 +2281,8 @@
+ 	length = rfb->u2PacketLen;
+ 	atomic_inc(&awdlCensus[awdl_census_index(rfb->fgHdrTran,
+ 		rfb->ucPayloadFormat, length)]);
++	if (!rfb->fgHdrTran && awdl_amsdu_cand(ad, rfb))
++		atomic_inc(&awdlAmsdu[AWDL_AMSDU_C_SEEN]);
+ 	if (length < 500 || length > 1600 ||
+ 	    atomic_inc_return(&awdlCensusLogged) > AWDL_CENSUS_LOG_MAX)
+ 		return;
+@@ -2281,6 +2306,58 @@
+ 		pos - base <= count && length <= count - (pos - base);
+ }
+ 
++/* Counting pre-filter shared by every raw A-MSDU hook, so one frame is
++ * classified the same way at each stage. Reads only inside the advertised
++ * RFB extent; the racy read of the epoch's own MAC only affects counters.
++ */
++static bool awdl_amsdu_cand(struct ADAPTER *ad, struct SW_RFB *rfb)
++{
++	return !rfb->fgHdrTran && rfb->pvHeader &&
++		awdl_diag_span(rfb, rfb->pvHeader, rfb->u2PacketLen,
++			CFG_RX_MAX_PKT_SIZE) &&
++		awdl_amsdu_candidate(rfb->pvHeader, rfb->u2PacketLen,
++			awdl_diag.own);
++}
++
++/* 0xa009: raw A-MSDU handling counters, layout in awdl_census.h. Written just
++ * before 0xa008, under awdl_diag_lock like the other epoch records.
++ */
++static void awdl_amsdu_record(struct ADAPTER *ad, uint8_t end)
++{
++	struct { struct ICS_BIN_LOG_HDR hdr; uint8_t body[AWDL_A009_BODY]; } rec;
++	uint32_t c[AWDL_AMSDU_C_NUM], i, parse = 0;
++	uint8_t on = READ_ONCE(awdl_amsdu_owner) == ad;
++
++	for (i = 0; i < AWDL_AMSDU_C_NUM; i++)
++		c[i] = atomic_read(&awdlAmsdu[i]);
++	for (i = 0; i < AWDL_AMSDU_REJ_NUM - 1; i++)
++		parse += c[AWDL_AMSDU_C_PARSE + i];
++	kalMemZero(&rec, sizeof(rec));
++	nicRxAwdlHeader(ad, &rec.hdr, 0xa009, sizeof(rec.body));
++	awdl_pack_a009(rec.body, end, on, awdl_diag.epoch,
++		ktime_get_boottime_ns(), c);
++	DBGLOG(INIT, INFO,
++		"AWDL amsdu %s v=1 epoch=%u on=%u seen=%u "
++		"sanity[cipher=%u fcs=%u icv=%u other=%u] off=%u "
++		"gate[desc=%u integ=%u sta=%u bss=%u sec=%u span=%u] parse=%u "
++		"norfb=%u ok=%u msdu=%u snap=%u nonsnap=%u maxsub=%u "
++		"dst[host=%u null=%u] seg[own=%u other=%u unk=%u]\n",
++		end ? "end" : "begin", awdl_diag.epoch, on,
++		c[AWDL_AMSDU_C_SEEN], c[AWDL_AMSDU_C_SANITY_CIPHER],
++		c[AWDL_AMSDU_C_SANITY_FCS], c[AWDL_AMSDU_C_SANITY_ICV],
++		c[AWDL_AMSDU_C_SANITY_OTHER], c[AWDL_AMSDU_C_MODE_OFF],
++		c[AWDL_AMSDU_C_GATE_DESC], c[AWDL_AMSDU_C_GATE_INTEGRITY],
++		c[AWDL_AMSDU_C_GATE_STA], c[AWDL_AMSDU_C_GATE_BSS],
++		c[AWDL_AMSDU_C_GATE_SEC], c[AWDL_AMSDU_C_GATE_SPAN], parse,
++		c[AWDL_AMSDU_C_NORFB], c[AWDL_AMSDU_C_OK],
++		c[AWDL_AMSDU_C_MSDU_OUT], c[AWDL_AMSDU_C_SNAP],
++		c[AWDL_AMSDU_C_NONSNAP], c[AWDL_AMSDU_C_MAX_SUB],
++		c[AWDL_AMSDU_C_DST_HOST], c[AWDL_AMSDU_C_DST_NULL],
++		c[AWDL_AMSDU_C_SEG_FIRST_OWN], c[AWDL_AMSDU_C_SEG_FIRST_OTHER],
++		c[AWDL_AMSDU_C_SEG_FIRST_UNK]);
++	kalIcsWrite(ad->prGlueInfo, (char *)&rec, sizeof(rec.hdr) + sizeof(rec.body));
++}
++
+ /* Numbered test packets only; no changes to buffers, flags or disposition. */
+ void nicRxAwdlProbe(struct ADAPTER *ad, struct SW_RFB *rfb, uint8_t stage)
+ {
+@@ -2346,6 +2423,7 @@
+ 	uint32_t note[AWDL_NOTE_COUNT], pkt[AWDL_PKT_TYPES] = {0};
+ 	uint32_t i;
+ 
++	awdl_amsdu_record(ad, end);
+ 	for (i = 0; i < AWDL_CENSUS_CELLS; i++)
+ 		census[i] = atomic_read(&awdlCensus[i]);
+ 	for (i = 0; i < AWDL_REJ_NUM; i++)
+@@ -2717,6 +2795,382 @@
+ 		kalIcsWrite(ad->prGlueInfo, (char *)&early, sizeof(early));
+ 	}
+ }
++
++/* AWDL raw A-MSDU begin (the host tests extract up to the end marker).
++ *
++ * While the RF monitor role is on, firmware delivers the router's A-MSDUs to
++ * our own station untranslated (HdrTran = 0, one RFB per MPDU), a form the
++ * data path cannot de-aggregate or reorder. nicRxAwdlRawAmsdu() rewrites such
++ * an MPDU into the translated sub-frame form the driver receives when the role
++ * is off (one RFB per MSDU, group 4 present, FIRST/MIDDLE/LAST), and the
++ * unmodified normal path then validates, reorders and delivers it.
++ * Everything that is not accepted keeps its previous handling, untouched.
++ */
++static_assert(RX_PAYLOAD_FORMAT_MSDU == 0 &&
++	RX_PAYLOAD_FORMAT_LAST_SUB_AMSDU == 1 &&
++	RX_PAYLOAD_FORMAT_MIDDLE_SUB_AMSDU == 2 &&
++	RX_PAYLOAD_FORMAT_FIRST_SUB_AMSDU == 3, "awdl_amsdu_pf() values");
++static_assert(sizeof(struct HW_MAC_RX_STS_GROUP_4) == AWDL_AMSDU_G4_LEN,
++	"group 4 size");
++
++void nicRxAwdlRawAmsduSet(struct ADAPTER *ad, uint8_t on)
++{
++	if (on)
++		WRITE_ONCE(awdl_amsdu_owner, ad);
++	else if (READ_ONCE(awdl_amsdu_owner) == ad)
++		WRITE_ONCE(awdl_amsdu_owner, NULL);
++}
++
++/* One numbered line per candidate, AWDL_AMSDU_LOG_MAX per epoch. res is the
++ * AWDL_AMSDU_C_* outcome, rej the parser reason (AWDL_AMSDU_REJ_*, 0 if none).
++ * Header fields only; for the first parser rejects also the 16 bytes behind
++ * the 802.11 header (sub-frame DA/SA/length, where the layout is decided).
++ */
++static void awdl_amsdu_log(struct ADAPTER *ad, struct SW_RFB *rfb,
++	uint32_t res, uint32_t rej, uint32_t nsub)
++{
++	const uint8_t *frame = rfb->pvHeader;
++	uint32_t dw2 = 0, hl, w[4] = {0}, i, total = 0;
++	int n = atomic_inc_return(&awdlAmsduLogged);
++
++	if (n > AWDL_AMSDU_LOG_MAX)
++		return;
++	if (rfb->prRxStatus && awdl_diag_span(rfb, rfb->prRxStatus, 12,
++	    RX_GET_PACKET_MAX_SIZE(ad)))
++		WLAN_GET_FIELD_32((const uint8_t *)rfb->prRxStatus + 8, &dw2);
++	DBGLOG(INIT, INFO,
++		"AWDL amsdu v=1 epoch=%u n=%d sn=%u tid=%u res=%u rej=%u nsub=%u "
++		"len=%u hdrlen=%u prot=%u sec=%u reorder=%u dw2=0x%08x\n",
++		READ_ONCE(awdl_diag.epoch), n, rfb->u2SSN, rfb->ucTid, res, rej,
++		nsub, rfb->u2PacketLen, rfb->u2HeaderLen, (frame[1] >> 6) & 1,
++		rfb->ucSecMode, rfb->fgReorderBuffer, dw2);
++	if (!rej)
++		return;
++	for (i = 0; i < AWDL_AMSDU_REJ_NUM - 1; i++)
++		total += atomic_read(&awdlAmsdu[AWDL_AMSDU_C_PARSE + i]);
++	hl = AWDL_AMSDU_QOS_HDR + ((frame[1] & 0x80) ? 4 : 0);
++	if (total > 4 || rfb->u2PacketLen < hl + 16)
++		return;
++	for (i = 0; i < 16; i++)
++		w[i / 4] = (w[i / 4] << 8) | frame[hl + i];
++	DBGLOG(INIT, INFO,
++		"AWDL amsdu reject epoch=%u n=%d rej=%u at=%u sub=%08x%08x%08x%08x\n",
++		READ_ONCE(awdl_diag.epoch), n, rej, hl, w[0], w[1], w[2], w[3]);
++}
++
++static void awdl_amsdu_done(struct ADAPTER *ad, struct SW_RFB *rfb,
++	uint32_t res, uint32_t rej, uint32_t nsub)
++{
++	atomic_inc(&awdlAmsdu[res]);
++	awdl_amsdu_log(ad, rfb, res, rej, nsub);
++}
++
++/* Counts only: a candidate the sanity check dropped before the handler. */
++void nicRxAwdlAmsduSanity(struct ADAPTER *ad, struct SW_RFB *rfb)
++{
++	if (!ad || !rfb || READ_ONCE(awdl_diag.owner) != ad ||
++	    !awdl_amsdu_cand(ad, rfb))
++		return;
++	awdl_amsdu_done(ad, rfb, rfb->fgIsFCS ? AWDL_AMSDU_C_SANITY_FCS :
++		rfb->fgIcvErr ? AWDL_AMSDU_C_SANITY_ICV :
++		rfb->fgIsCipherMS ? AWDL_AMSDU_C_SANITY_CIPHER :
++		AWDL_AMSDU_C_SANITY_OTHER, 0, 0);
++}
++
++/* Counts only: where a produced sub-frame left nicRxIndicatePackets. */
++void nicRxAwdlAmsduDst(struct SW_RFB *rfb, uint8_t null)
++{
++	if (likely(!rfb->fgAwdlSub))
++		return;
++	rfb->fgAwdlSub = FALSE;
++	atomic_inc(&awdlAmsdu[null ? AWDL_AMSDU_C_DST_NULL :
++		AWDL_AMSDU_C_DST_HOST]);
++}
++
++/* Counts only: is the first segment of a skipped multi-segment RX descriptor
++ * addressed to us? Parses a private copy of the RFB head, so the RFB that is
++ * about to be skipped is not written. len is the valid length of the segment.
++ */
++void nicRxAwdlSegNote(struct ADAPTER *ad, struct SW_RFB *rfb, uint32_t len)
++{
++	struct SW_RFB view;
++	unsigned long base, pos, flags;
++	uint32_t index = AWDL_AMSDU_C_SEG_FIRST_UNK, off;
++
++	if (!ad || !rfb || READ_ONCE(awdl_diag.owner) != ad)
++		return;
++	if (!rfb->pucRecvBuff || len > CFG_RX_MAX_PKT_SIZE ||
++	    len < ad->chip_info->rxd_size)
++		goto count;
++	view = *rfb;
++	view.prRxStatus = view.pucRecvBuff;
++	nicRxFillRFB(ad, &view);
++	base = (unsigned long)view.pucRecvBuff;
++	pos = (unsigned long)view.pvHeader;
++	if (pos < base || pos - base > len)
++		goto count;
++	off = (uint32_t)(pos - base) + (view.fgHdrTran ? 0 : 4);
++	if (off + MAC_ADDR_LEN > len)
++		goto count;
++	spin_lock_irqsave(&awdl_diag_lock, flags);
++	index = kalMemCmp(view.pucRecvBuff + off, awdl_diag.own, MAC_ADDR_LEN) ?
++		AWDL_AMSDU_C_SEG_FIRST_OTHER : AWDL_AMSDU_C_SEG_FIRST_OWN;
++	spin_unlock_irqrestore(&awdl_diag_lock, flags);
++count:
++	atomic_inc(&awdlAmsdu[index]);
++}
++
++#if AWDL_RAW_AMSDU
++/* A-MSDU is only defined for CCMP/GCMP-class pairwise ciphers. */
++static bool awdl_amsdu_cipher(uint8_t mode)
++{
++	return mode == CIPHER_SUITE_CCMP || mode == CIPHER_SUITE_CCMP_256 ||
++		mode == CIPHER_SUITE_GCMP_128 || mode == CIPHER_SUITE_GCMP_256;
++}
++
++/* Eligibility over descriptor, station and BSS state. Returns 0 or the
++ * AWDL_AMSDU_C_GATE_* counter of the first failed rule. Reads only.
++ */
++static uint32_t awdl_amsdu_gate(struct ADAPTER *ad, struct SW_RFB *rfb,
++	struct BSS_INFO **bss_out, bool *prot)
++{
++	struct STA_RECORD *sta = rfb->prStaRec;
++	struct BSS_INFO *bss;
++
++	if (rfb->ucPacketType != RX_PKT_TYPE_RX_DATA ||
++	    rfb->ucPayloadFormat != RX_PAYLOAD_FORMAT_MSDU ||
++	    !rfb->fgDataFrame || rfb->fgFragFrame || rfb->fgIsFrag ||
++	    rfb->ucOFLD || rfb->fgIsBC || rfb->fgIsMC ||
++	    rfb->ucTid >= CFG_RX_MAX_BA_TID_NUM)
++		return AWDL_AMSDU_C_GATE_DESC;
++	/* The frame passed the sanity check, whose EAPOL exemption reads bytes
++	 * that belong to address 2 in a raw header: re-check, do not rely on it.
++	 */
++	if (rfb->fgIsFCS || rfb->fgIcvErr || rfb->fgIsCipherMS ||
++	    rfb->fgIsCipherLenMS)
++		return AWDL_AMSDU_C_GATE_INTEGRITY;
++	if (!sta || !sta->fgIsInUse || sta->ucStaState != STA_STATE_3 ||
++	    rfb->ucWlanIdx != sta->ucWlanIndex)
++		return AWDL_AMSDU_C_GATE_STA;
++	bss = GET_BSS_INFO_BY_INDEX(ad, sta->ucBssIndex);
++	if (!bss || !IS_BSS_AIS(bss) ||
++	    bss->eCurrentOPMode != OP_MODE_INFRASTRUCTURE ||
++	    !IS_BSS_ACTIVE(bss) ||
++	    bss->eConnectionState != MEDIA_STATE_CONNECTED ||
++	    bss->prStaRecOfAP != sta)
++		return AWDL_AMSDU_C_GATE_BSS;
++	if (secIsProtectedBss(ad, bss)) {
++		if (!sta->fgTransmitKeyExist ||
++		    !awdl_amsdu_cipher(rfb->ucSecMode))
++			return AWDL_AMSDU_C_GATE_SEC;
++		*prot = true;
++	} else {
++		if (rfb->ucSecMode != CIPHER_SUITE_NONE)
++			return AWDL_AMSDU_C_GATE_SEC;
++		*prot = false;
++	}
++	/* The parser only ever sees (pvHeader, u2PacketLen) inside the buffer,
++	 * and the converted view must start inside it too.
++	 */
++	if (!rfb->pucRecvBuff || rfb->prRxStatus != (void *)rfb->pucRecvBuff ||
++	    !awdl_diag_span(rfb, rfb->pvHeader, rfb->u2PacketLen,
++		CFG_RX_MAX_PKT_SIZE) ||
++	    awdl_amsdu_g4_off((uint32_t)((uint8_t *)rfb->pvHeader -
++		rfb->pucRecvBuff)) + AWDL_AMSDU_ETH_OFF > CFG_RX_MAX_PKT_SIZE)
++		return AWDL_AMSDU_C_GATE_SPAN;
++	*bss_out = bss;
++	return 0;
++}
++
++/* Give one RFB the translated view of one sub-frame. src is the untouched
++ * MPDU; for the original RFB it is the same buffer, which is safe because the
++ * Ethernet frame is written below the sub-frame it is read from and the
++ * group-4 block ends before the first sub-frame starts.
++ */
++static void awdl_amsdu_view(struct SW_RFB *rfb, const struct awdl_amsdu_hdr *hdr,
++	const uint8_t *src, const struct awdl_amsdu_sub *sub, uint32_t g4_off,
++	uint8_t pf)
++{
++	struct HW_MAC_RX_STS_GROUP_4 *g4 =
++		(struct HW_MAC_RX_STS_GROUP_4 *)(rfb->pucRecvBuff + g4_off);
++	uint8_t *eth = rfb->pucRecvBuff + g4_off + AWDL_AMSDU_ETH_OFF;
++	uint32_t i;
++
++	awdl_amsdu_emit(eth, src, sub);
++	g4->u2FrameCtl = hdr->fc;
++	kalMemCopy(g4->aucTA, hdr->ta, MAC_ADDR_LEN);
++	g4->u2SeqFrag = hdr->seq_ctrl;
++	g4->u2Qos = hdr->qos;
++	g4->u4HTC = hdr->htc;
++	rfb->prRxStatusGroup4 = g4;
++	rfb->ucGroupVLD |= BIT(RX_GROUP_VLD_4);
++	rfb->fgHdrTran = TRUE;
++	rfb->pvHeader = eth;
++	rfb->u2HeaderLen = ETH_HLEN;
++	rfb->u2PacketLen = (uint16_t)sub->eth_len;
++	rfb->u2RxByteCount = (uint16_t)(g4_off + AWDL_AMSDU_ETH_OFF +
++		sub->eth_len);
++	rfb->u2SSN = hdr->seq_ctrl >> MASK_SC_SEQ_NUM_OFFSET;
++	rfb->ucTid = hdr->qos & 0x000f;
++	rfb->ucPayloadFormat = pf;
++	rfb->u2EthTypeLen = 0;
++	nicRxFillEthTypeLen(rfb);
++	/* Hardware checksum results described the MPDU; let the stack verify. */
++	for (i = 0; i < CSUM_TYPE_NUM; i++)
++		rfb->aeCSUM[i] = CSUM_RES_NONE;
++	rfb->fgAwdlSub = TRUE;
++}
++
++static void awdl_amsdu_return(struct ADAPTER *ad, struct QUE *que)
++{
++	struct SW_RFB *rfb;
++
++	for (;;) {
++		QUEUE_REMOVE_HEAD(que, rfb, struct SW_RFB *);
++		if (!rfb)
++			break;
++		nicRxReturnRFB(ad, rfb);
++	}
++}
++
++struct SW_RFB *nicRxAwdlRawAmsdu(struct ADAPTER *ad, struct SW_RFB *rfb)
++{
++	struct RX_CTRL *rx_ctrl;
++	struct awdl_amsdu_hdr hdr;
++	struct awdl_amsdu_sub first, sub;
++	struct BSS_INFO *bss = NULL;
++	struct SW_RFB *clone, *head = NULL, *tail = NULL;
++	struct QUE que;
++	const uint8_t *frame;
++	uint32_t n = 0, i, pos, hdr_off, g4_off, len, gate, snap = 0;
++	bool prot = false;
++	int res;
++
++	if (!ad || !rfb || rfb->fgHdrTran)
++		return NULL;
++	if (READ_ONCE(awdl_diag.owner) != ad)
++		return NULL;
++	if (!awdl_amsdu_cand(ad, rfb))
++		return NULL;
++	if (READ_ONCE(awdl_amsdu_owner) != ad) {
++		awdl_amsdu_done(ad, rfb, AWDL_AMSDU_C_MODE_OFF, 0, 0);
++		return NULL;
++	}
++	gate = awdl_amsdu_gate(ad, rfb, &bss, &prot);
++	if (gate) {
++		awdl_amsdu_done(ad, rfb, gate, 0, 0);
++		return NULL;
++	}
++	frame = rfb->pvHeader;
++	len = rfb->u2PacketLen;
++	hdr_off = (uint32_t)(frame - rfb->pucRecvBuff);
++	g4_off = awdl_amsdu_g4_off(hdr_off);
++	res = awdl_amsdu_head(frame, len, rfb->u2HeaderLen, rfb->ucTid,
++		bss->aucOwnMacAddr, bss->aucBSSID, prot, &hdr);
++	if (!res)
++		res = awdl_amsdu_scan(frame, len, &hdr, bss->aucOwnMacAddr,
++			CFG_RX_MAX_PKT_SIZE - (g4_off + AWDL_AMSDU_ETH_OFF), &n);
++	if (res) {
++		awdl_amsdu_done(ad, rfb, AWDL_AMSDU_C_PARSE + (uint32_t)-res - 1,
++			(uint32_t)-res, n);
++		return NULL;
++	}
++
++	/* Extra RFBs for sub-frames 1..n-1, same reserve rule as the broadcast
++	 * duplicate path. Nothing of the original has been written yet.
++	 */
++	QUEUE_INITIALIZE(&que);
++	if (n > 1) {
++		rx_ctrl = &ad->rRxCtrl;
++		if (RX_GET_FREE_RFB_CNT(rx_ctrl) < CFG_RX_MAX_PKT_NUM -
++		    (CFG_NUM_OF_QM_RX_PKT_NUM - 16) + (n - 1))
++			goto norfb;
++		NIC_RX_DEQUEUE_FREE_QUE(ad, n - 1, &que, RFB_TRACK_DATA);
++		if (que.u4NumElem != n - 1)
++			goto norfb;
++		for (clone = QUEUE_GET_HEAD(&que); clone;
++		     clone = QUEUE_GET_NEXT_ENTRY(clone)) {
++			if (!clone->pvPacket ||
++			    kalDuplicateSwRfbSanity(clone) != WLAN_STATUS_SUCCESS)
++				goto norfb;
++		}
++	}
++
++	/* Emit pass: the same iterator over the still unmodified MPDU. */
++	pos = hdr.hdrlen;
++	if (awdl_amsdu_next(frame, len, &pos, &first) != 1)
++		goto mismatch;
++	snap += first.snap;
++	for (i = 1; i < n; i++) {
++		if (awdl_amsdu_next(frame, len, &pos, &sub) != 1)
++			goto mismatch;
++		snap += sub.snap;
++		QUEUE_REMOVE_HEAD(&que, clone, struct SW_RFB *);
++		if (!clone)
++			goto mismatch;
++		/* A free RFB keeps fields of its previous use: start clean. */
++		if (nicRxSetupRFB(ad, clone) != WLAN_STATUS_SUCCESS) {
++			nicRxReturnRFB(ad, clone);
++			goto mismatch;
++		}
++		kalMemCopy(clone->pucRecvBuff, rfb->pucRecvBuff,
++			hdr_off + hdr.hdrlen);
++		nicRxFillRFB(ad, clone);
++		GLUE_COPY_PRIV_DATA(clone->pvPacket, rfb->pvPacket);
++		clone->ucPacketType = rfb->ucPacketType;
++		clone->fgDataFrame = rfb->fgDataFrame;
++		clone->fgFragFrame = rfb->fgFragFrame;
++		clone->fgReorderBuffer = rfb->fgReorderBuffer;
++		clone->fgIsCipherMS = rfb->fgIsCipherMS;
++		clone->ucRxMode = rfb->ucRxMode;
++		clone->ucRxMcs = rfb->ucRxMcs;
++		clone->rIntTime = rfb->rIntTime;
++		awdl_amsdu_view(clone, &hdr, frame, &sub, g4_off,
++			awdl_amsdu_pf(i, n));
++		QM_RX_SET_NEXT_SW_RFB(clone, NULL);
++		if (tail)
++			QM_RX_SET_NEXT_SW_RFB(tail, clone);
++		else
++			head = clone;
++		tail = clone;
++	}
++	if (awdl_amsdu_next(frame, len, &pos, &sub) != 0)
++		goto mismatch;
++
++	/* Every check passed and every clone is built: convert the original. */
++	awdl_amsdu_done(ad, rfb, AWDL_AMSDU_C_OK, 0, n);
++	awdl_amsdu_view(rfb, &hdr, frame, &first, g4_off, awdl_amsdu_pf(0, n));
++	for (i = 0; i < n; i++)
++		atomic_inc(&awdlAmsdu[AWDL_AMSDU_C_MSDU_OUT]);
++	for (i = 0; i < snap; i++)
++		atomic_inc(&awdlAmsdu[AWDL_AMSDU_C_SNAP]);
++	for (i = snap; i < n; i++)
++		atomic_inc(&awdlAmsdu[AWDL_AMSDU_C_NONSNAP]);
++	if ((int)n > atomic_read(&awdlAmsdu[AWDL_AMSDU_C_MAX_SUB]))
++		atomic_set(&awdlAmsdu[AWDL_AMSDU_C_MAX_SUB], (int)n);
++	nicRxAwdlProbe(ad, rfb, 0);
++	for (clone = head; clone; clone = QM_RX_GET_NEXT_SW_RFB(clone))
++		nicRxAwdlProbe(ad, clone, 0);
++	return head;
++
++mismatch:
++	/* Scan and emit disagree (cannot happen for an unmodified buffer) or a
++	 * clone could not be prepared: give every RFB back, keep the original.
++	 */
++	while (head) {
++		clone = head;
++		head = QM_RX_GET_NEXT_SW_RFB(clone);
++		QM_RX_SET_NEXT_SW_RFB(clone, NULL);
++		clone->fgAwdlSub = FALSE;
++		nicRxReturnRFB(ad, clone);
++	}
++norfb:
++	awdl_amsdu_return(ad, &que);
++	awdl_amsdu_done(ad, rfb, AWDL_AMSDU_C_NORFB, 0, n);
++	return NULL;
++}
++#endif /* AWDL_RAW_AMSDU */
++/* AWDL raw A-MSDU end */
+ #endif
+ 
+ void nicRxProcessDataPacket(struct ADAPTER *prAdapter,
+@@ -2724,6 +3178,9 @@
+ {
+ 	struct RX_CTRL *prRxCtrl;
+ 	struct SW_RFB *prRetSwRfb;
++#if AWDL_RAW_AMSDU
++	struct SW_RFB *prSubNext = NULL;
++#endif
+ 	struct HW_MAC_RX_DESC *prRxStatus;
+ 
+ 	u_int8_t fgDrop;
+@@ -2762,6 +3219,8 @@
+ #if CFG_SUPPORT_FRAG_AGG_VALIDATION
+ 	prSwRfb->fgIsFirstSubAMSDULLCMS = FALSE;
+ #endif /* CFG_SUPPORT_FRAG_AGG_VALIDATION */
++	/* An RFB dropped earlier is reused without being zeroed. */
++	prSwRfb->fgAwdlSub = FALSE;
+ 
+ 	nicRxFillRFB(prAdapter, prSwRfb);
+ #if CFG_SUPPORT_ICS
+@@ -2804,6 +3263,8 @@
+ #if CFG_SUPPORT_ICS
+ 	if (fgDrop)
+ 		nicRxAwdlProbe(prAdapter, prSwRfb, 1);
++	if (fgDrop)
++		nicRxAwdlAmsduSanity(prAdapter, prSwRfb);
+ #endif
+ 
+ 	if (fgDrop && prRxStatus->ucWlanIdx >= WTBL_SIZE &&
+@@ -2822,6 +3283,14 @@
+ 
+ 	/* if(secCheckClassError(prAdapter, prSwRfb, prStaRec) == TRUE && */
+ 	if (prAdapter->fgTestMode == FALSE && fgDrop == FALSE) {
++#if AWDL_RAW_AMSDU
++		/* Untranslated own-station A-MSDU under the RF monitor role:
++		 * continue with its translated sub-frames, one RFB per pass.
++		 */
++		if (unlikely(!prSwRfb->fgHdrTran))
++			prSubNext = nicRxAwdlRawAmsdu(prAdapter, prSwRfb);
++awdl_sub_next:
++#endif
+ 		ucBssIndex = secGetBssIdxByWlanIdx(prAdapter,
+ 						   prSwRfb->ucWlanIdx);
+ 		GLUE_SET_PKT_BSS_IDX(prSwRfb->pvPacket, ucBssIndex);
+@@ -2865,6 +3334,14 @@
+ 		prRetSwRfb = qmHandleRxPackets(prAdapter, prSwRfb);
+ 		if (prRetSwRfb != NULL)
+ 			nicRxIndicatePackets(prAdapter, prRetSwRfb);
++#if AWDL_RAW_AMSDU
++		if (unlikely(prSubNext)) {
++			prSwRfb = prSubNext;
++			prSubNext = QM_RX_GET_NEXT_SW_RFB(prSwRfb);
++			QM_RX_SET_NEXT_SW_RFB(prSwRfb, NULL);
++			goto awdl_sub_next;
++		}
++#endif
+ 	} else {
+ 		nicRxReturnRFB(prAdapter, prSwRfb);
+ 		RX_INC_CNT(prRxCtrl, RX_CLASS_ERR_DROP_COUNT);
+--- a/os/linux/hif/common/kal_pdma.c
++++ b/os/linux/hif/common/kal_pdma.c
+@@ -3178,6 +3178,11 @@
+ 	NIC_DUMP_RXDMAD(prAdapter, (uint8_t *)pRxD, sizeof(struct RXD_STRUCT));
+ 
+ 	if (fgDebugSegment) {
++#if CFG_SUPPORT_ICS
++		/* Observation only: is the skipped frame addressed to us? */
++		if (eType == RX_SEGMENT_FIRST)
++			nicRxAwdlSegNote(prAdapter, prSwRfb, pRxD->SDLen0);
++#endif
+ 		kalDevDebugSegment(prAdapter, prSwRfb, eType, pRxD->SDLen0);
+ 		goto skip;
+ 	}
+--- a/os/linux/gl_vendor.c
++++ b/os/linux/gl_vendor.c
+@@ -1300,6 +1300,7 @@
+ 	unsigned long expires;
+ 	uint8_t lease, rx;
+ 	bool active, failed;
++	uint8_t flags;	/* start byte 3; bit 0: legacy raw A-MSDU handling */
+ } awdl_rf;
+ 
+ static void awdl_watchdog(struct work_struct *work);
+@@ -1930,7 +1931,10 @@
+ #if CFG_SUPPORT_ICS
+ 	if (awdl_rf.glue)
+ 		nicRxAwdlDiagEnd(awdl_rf.glue->prAdapter);
++	if (awdl_rf.glue)
++		nicRxAwdlRawAmsduSet(awdl_rf.glue->prAdapter, 0);
+ #endif
++	awdl_rf.flags = 0;
+ 	awdl_rf.active = false;
+ 	awdl_rf.failed = false;
+ 	awdl_rf.lease = 0;
+@@ -2024,7 +2028,7 @@
+ }
+ 
+ static int awdl_rf_start_locked(struct GLUE_INFO *glue, uint8_t bss,
+-	uint8_t lease, uint8_t rx)
++	uint8_t lease, uint8_t rx, uint8_t flags)
+ {
+ 	struct AWDL_RF_SNAPSHOT snapshot;
+ 	int ret;
+@@ -2038,12 +2042,16 @@
+ 	if (ret)
+ 		return ret;
+ 	if (awdl_rf.active) {
+-		if (awdl_rf.failed || kalMemCmp(&snapshot, &awdl_rf.saved, sizeof(snapshot)))
++		if (awdl_rf.failed || flags != awdl_rf.flags ||
++		    kalMemCmp(&snapshot, &awdl_rf.saved, sizeof(snapshot)))
+ 			return -EBUSY;
+ 	} else {
+ 		awdl_rf.glue = glue;
+ 		awdl_rf.saved = snapshot;
++		awdl_rf.flags = flags;
+ #if CFG_SUPPORT_ICS
++		/* The handler only runs inside the epoch begun next. */
++		nicRxAwdlRawAmsduSet(glue->prAdapter, !(flags & 1));
+ 		nicRxAwdlDiagBegin(glue->prAdapter, snapshot.own, snapshot.bssid);
+ #endif
+ 		awdl_rf.active = true;
+@@ -2817,15 +2825,18 @@
+ 	return cfg80211_vendor_cmd_reply(skb);
+ }
+ 
+-/* Vendor94 op6: [action 0 stop/1 start/2 query][lease][rx_format][0].
++/* Vendor94 op6: [action 0 stop/1 start/2 query][lease][rx_format][flags].
+  * Start requires a finite 1..60s lease and RX format1/2. Stop/query require zeros.
++ * flags is 0 except for start, where bit 0 selects the legacy handling of raw
++ * A-MSDUs (handler of patch 0029 off) for the role being started; a renewal
++ * must repeat the flags of the first start (-EBUSY otherwise).
+  * Query is read-only: attr4,40 bytes: version,owned,lease-left,rx,bss,snapshot-valid,
+- * disable-pending,reserved, saved16-byte monitor geometry,current16-byte geometry.
++ * disable-pending,start flags, saved16-byte monitor geometry,current16-byte geometry.
+  * Legacy session/status/injection and standalone wire formats are unchanged.
+  */
+ static bool awdl_rf_check(const uint8_t *data, int len)
+ {
+-	if (len != 4 || data[0] > 4 || data[3])
++	if (len != 4 || data[0] > 4 || data[3] > (data[0] == 1 ? 1 : 0))
+ 		return false;
+ 	if (data[0] == 1)
+ 		return data[1] >= 1 && data[1] <= 60 && data[2] >= 1 && data[2] <= 2;
+@@ -2853,7 +2864,7 @@
+ 	bss = wlanGetBssIdx(wdev->netdev);
+ 	mutex_lock(&awdl_lock);
+ 	if (data[0] == 1)
+-		ret = awdl_rf_start_locked(glue, bss, data[1], data[2]);
++		ret = awdl_rf_start_locked(glue, bss, data[1], data[2], data[3]);
+ 	else if (data[0] == 0)
+ 		ret = awdl_rf_stop_locked();
+ #if CFG_SUPPORT_ICS
+@@ -2873,6 +2884,7 @@
+ 		status[3] = awdl_rf.rx;
+ 		status[4] = awdl_rf.saved.bss;
+ 		status[6] = awdl_rf.failed;
++		status[7] = awdl_rf.flags;
+ 		kalMemCopy(&status[8], &awdl_rf.saved.mon, sizeof(snapshot.mon));
+ 		if (!awdl_rf_snapshot(glue, bss, &snapshot)) {
+ 			status[5] = 1;

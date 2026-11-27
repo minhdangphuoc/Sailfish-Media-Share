@@ -1,0 +1,36 @@
+# Prompt for a separate AirDrop session
+
+Historical hardware-investigation prompt. For the current app integration task,
+start with [airdrop-app-implementation-handoff.md](airdrop-app-implementation-handoff.md)
+and the current section of [airdrop-codex-handoff.md](airdrop-codex-handoff.md).
+The statements below about no available Mac, impossible AWDL and the old restricted
+investigation scope are superseded by verified transfers and the owner's request
+to finish app integration. Preserve the device safety and optional-package rules.
+
+You are working on AirDrop support for "Media Share", a Sailfish OS file-sharing app in /home/minhdang/Work/jolla-media-share (read PLAN.md sections 4, 5, 11, 13-15, docs/hardware.md, docs/dbus-api.md first). LocalSend and Quick Share are handled in other sessions. Do not edit src/core, src/daemon, src/transports/localsend, src/transports/quickshare or ui/ without asking; your area is src/transports/airdrop/, addons/airdrop/ (new) and docs/airdrop-*.md.
+
+## Goal
+Find out, with evidence, whether and how Media Share can do real AirDrop (send and receive with iPhones and Macs) on the owner's phone, and build the smallest working version of whatever route is possible. AirDrop stays experimental, off by default, and every failure must show up in Settings as "unavailable" with a reason (the app's adaptive-protocol rule). Report honestly: what you ran and saw versus what you only read.
+
+## Facts already established (do not redo)
+- Test phone: Jolla Phone 2026 at ssh root@192.168.2.16 (also defaultuser; run user things with `su defaultuser -c "XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket ..."`). Sailfish OS 5.3, aarch64, kernel 6.12.38, MediaTek MT6858 (= Dimensity 7100), BlueZ 5.87. The phone has no tcpdump, nc, strings, python, lsmod, bluetoothctl; busybox lacks nc/wget applets; `iw` is /usr/sbin/iw.
+- Wi-Fi is on-SoC MediaTek (platform driver "wlan", interfaces wlan0, p2p0, p2p1). `iw phy` lists interface modes AP, P2P-client, P2P-GO and, by absence, no monitor mode and no NAN. SDK build engine: PATH=$HOME/SailfishOS/bin:$PATH, target SailfishOS-5.1.0.11-aarch64 (Qt 5.6.3, OpenSSL 1.1.1w), build with `sfdk build ..` from a new empty build dir, one build at a time, rpm/ spec files live in the project root.
+- BLE: BlueZ exposes LEAdvertisingManager1 on /org/bluez/hci1 (NOT hci0; find the adapter via the ObjectManager), 16 instances, HardwareOffload, 1M/2M/Coded. Whether Apple devices react to a BLE advertisement from this phone is untested.
+- The phone is on the "JollaGuest" Wi-Fi (10.201.201.0/24). LocalSend/Quick Share already work between the Jolla phone and a Nothing Phone on it, so the network allows device-to-device traffic. The owner has NO iPhone or Mac available; ask before assuming any Apple device. A USB-C OTG dongle option is untested.
+- AirDrop needs AWDL (Apple Wireless Direct Link) to discover and talk to iPhones, plus BLE, mDNS `_airdrop._tcp`, HTTPS /Discover /Ask /Upload and cpio/gzip payloads. Contacts Only needs Apple-signed records (out of scope, do not extract credentials from Apple devices).
+- brcmfmac-awdl (Linux patch series for Broadcom Wi-Fi, T2 Macs, https://phoronix.com/news/Linux-Kernel-Apple-AirDrop-Code): AWDL runs in Apple's Broadcom firmware, the driver only exposes it when the firmware advertises "awdl". The Jolla Phone has MediaTek closed firmware, so this cannot be ported by writing a driver patch. Do not claim otherwise.
+- References: https://github.com/t4t5/owly (Rust, MIT, real AirDrop with iPhones on Linux, needs a supported Wi-Fi card, root, NetworkManager and systemd; owlyd runs AWDL and exposes awdl0), https://github.com/benitbuhner/airdrop-for-everything (Rust, MIT, LAN mode works only with other instances and Macs with BrowseAllInterfaces; cannot discover iPhones without AWDL; Android has no AWDL), https://github.com/seemoo-lab/opendrop (Python, GPL-3.0) and https://github.com/seemoo-lab/owl (C, GPL-3.0, needs monitor mode plus injection, archived).
+- Licensing decision by the owner: third-party AirDrop components are NOT built into the app. They are separate optional packages the user installs, so their licences (including GPL) are not a blocker. Keep them out of the main package; the main app only detects them at run time.
+- The app already has a probe-only AirDropTransport in src/transports/airdrop/ returning Unavailable("no-awdl", "Wi-Fi has no AWDL"), the Transport interface in src/core/transport.h, the adaptive state machine in the TransportManager, and a Settings row per protocol.
+
+## What to do
+1. Re-verify the hardware limits cheaply and safely: from the phone, read what the MediaTek driver exposes (nl80211 via `iw phy`, supported commands including frame registration/TX management frames, `iw dev`), without creating interfaces or touching the owner's Wi-Fi connection. Do NOT create a monitor interface or load/unload anything on the phone without asking the owner first.
+2. Decide the route, in this order of preference, with evidence for each: (a) AWDL on the phone's own radio (expected: impossible; prove or disprove with driver capabilities); (b) a USB Wi-Fi dongle with a chip supported by owly or the brcmfmac-awdl/OWL route plugged into the phone via USB OTG (check the phone kernel has USB host mode and the dongle driver; expected to need a kernel module the vendor kernel lacks); (c) LAN-only AirDrop to Macs with BrowseAllInterfaces and to other airdrop-for-everything instances (needs a Mac or another device, ask the owner); (d) nothing feasible: then keep the stub and write the evidence down.
+3. If a route works, build it as a separate optional add-on package (addons/airdrop/, own RPM spec, root service only if unavoidable) and connect it through the existing Transport interface, with probe() reporting the specific reason when something is missing (add-on not installed, no supported adapter, awdl0 down, Apple device not in "Everyone for 10 minutes" mode). Off by default, labelled experimental. Pin third-party sources by commit, review their code before building, and run nothing from them as root before reading it.
+4. Test only with real hardware the owner confirms; never claim AirDrop works without a real transfer to or from an Apple device. Write results to docs/airdrop-findings.md.
+
+## Rules
+- Never mention any AI tool or its vendor in code, comments, docs, commits or package metadata. No git commits unless asked.
+- Do not install, remove or reboot anything on the phone, change system files, or touch the firewall without asking; the owner installs RPMs. Reading over ssh and running your own binaries from /home/defaultuser is fine; clean up afterwards.
+- Do not unlock the phone. If it shows the security code screen, stop and tell the owner. Do not use `pkill -f` over ssh (it kills your own command). Screenshots: wake the display via `dbus-send --system --dest=com.nokia.mce /com/nokia/mce/request com.nokia.mce.request.req_display_state_on` then `su defaultuser -c "XDG_RUNTIME_DIR=/run/user/100000 sailfish-devagent --request screenshot"`.
+- Mark every claim VERIFIED (with command output or URL) or UNVERIFIED. Prefer deleting scope over adding it: if AirDrop cannot work on this phone, say so plainly and propose the smallest honest UI (an unavailable row with the reason).

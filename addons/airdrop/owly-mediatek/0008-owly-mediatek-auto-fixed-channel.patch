@@ -1,0 +1,151 @@
+--- a/crates/owly-radio/src/mediatek.rs
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -4,9 +4,9 @@
+ //! Its [`Air`] sends a frame as an nl80211 vendor command (OUI 0x000CE7,
+ //! subcommand 91) that has the firmware transmit it on the station's
+ //! channel, and receives what the firmware's ICS sniffer delivers on
+-//! `/dev/fw_log_ics`. AWDL uses Fixed presence on channel 149 with a fixed
+-//! announcement schedule. The station must already be on that channel;
+-//! this backend never follows an AP channel change. There is no monitor
++//! `/dev/fw_log_ics`. AWDL uses Fixed presence on the connected
++//! station channel with a fixed announcement schedule. No manual channel
++//! setting or per-slot radio hopping is used. There is no monitor
+ //! interface. `awdl0` is the same TAP device [`Native`] makes.
+ //!
+ //! `/etc/owly/radio.toml` selects it with `backend = "mediatek"`; `station`
+@@ -233,7 +233,7 @@
+         let (peers_tx, peers) = watch::channel(Vec::new());
+         let (state_tx, state) = watch::channel(LinkState::Up);
+         let (stop, mut stopped) = watch::channel(false);
+-        let (node, mac) = {
++        let (node, mac, channel) = {
+             let station = station.clone();
+             tokio::task::spawn_blocking(move || start_node(&station, &cfg, peers_tx))
+                 .await
+@@ -241,10 +241,24 @@
+         };
+         let index = node.index;
+         let mut failed = node.failed();
++        let watched_station = station.clone();
+         let supervisor = tokio::spawn(async move {
++            let expected_freq = channel.freq_mhz();
++            let mut channel_watch = tokio::time::interval(Duration::from_secs(2));
+             loop {
+                 tokio::select! {
+                     _ = stopped.changed() => break,
++                    _ = channel_watch.tick() => {
++                        let station = watched_station.clone();
++                        let actual = tokio::task::spawn_blocking(move || station_frequency(&System, &station))
++                            .await.ok().flatten();
++                        if actual.is_some() && actual != expected_freq {
++                            state_tx.send_replace(LinkState::Lost(
++                                "Wi-Fi channel changed during Fixed mode; restart the AirDrop session.".into(),
++                            ));
++                            break;
++                        }
++                    },
+                     Ok(()) = failed.changed() => {
+                         if let Some(why) = failed.borrow_and_update().clone() {
+                             tracing::warn!("link lost: {why}");
+@@ -265,7 +279,7 @@
+             supervisor,
+             stop,
+         });
+-        tracing::info!("fixed mode up on {station}, channel 149");
++        tracing::info!("fixed mode up on {station}, channel {}", channel.0);
+         Ok(Link {
+             name: AWDL_IFACE.into(),
+             index,
+@@ -316,21 +330,29 @@
+     mhz.parse().ok()
+ }
+ 
+-/// Fixed presence requires the station on 149; never infer it from the SSID.
++/// Conventional 20 MHz 2.4/5 GHz primary channels. The station association
++/// still decides availability/regulatory permission; no unassociated retuning.
++pub fn supported_fixed_channel(channel: u8) -> bool {
++    matches!(channel, 1..=13)
++        || ((36..=64).contains(&channel) || (100..=144).contains(&channel))
++            && channel % 4 == 0
++        || (149..=177).contains(&channel) && (channel - 149) % 4 == 0
++}
++
+ fn fixed_radio(freq: u32) -> Result<RadioConstraints, Error> {
+-    if freq != 5745 {
+-        return Err(Error::not_now(
+-            "Fixed mode requires Wi-Fi connected on channel 149 (5745 MHz).",
+-        ));
+-    }
+-    Ok(RadioConstraints { channel: Channel(149), presence: Presence::Fixed })
++    let channel = Channel::from_freq_mhz(freq)
++        .filter(|c| supported_fixed_channel(c.0))
++        .ok_or_else(|| Error::not_now(
++            "Fixed mode requires a connected, supported 2.4/5 GHz Wi-Fi channel.",
++        ))?;
++    Ok(RadioConstraints { channel, presence: Presence::Fixed })
+ }
+ 
+ fn start_node(
+     station: &str,
+     cfg: &RadioConfig,
+     peers: watch::Sender<Vec<owly_awdl::PeerInfo>>,
+-) -> Result<(Native, crate::radio::MacAddr), Error> {
++) -> Result<(Native, crate::radio::MacAddr, Channel), Error> {
+     let ops = System;
+     let mut freq = None;
+     for _ in 0..15 {
+@@ -342,7 +364,7 @@
+     }
+     let Some(freq) = freq else {
+         return Err(Error::not_now(
+-            "Fixed mode requires Wi-Fi connected on channel 149 (5745 MHz).",
++            "Fixed mode requires a connected, supported 2.4/5 GHz Wi-Fi channel.",
+         ));
+     };
+     let radio = fixed_radio(freq)?;
+@@ -354,6 +376,7 @@
+         .ok()
+         .filter(|h| !h.is_empty())
+         .unwrap_or_else(|| "owly".into());
++    let channel = radio.channel;
+     let mut awdl = Config::new(mac, &name, radio);
+     if let Some(rate) = cfg.tx_rate.as_deref().and_then(owly_awdl::TxRate::parse) {
+         awdl.rate = rate;
+@@ -372,7 +395,7 @@
+         rtnl,
+     )
+     .map_err(|e| Error::no_radio(format!("Couldn't start AWDL: {e}")))?;
+-    Ok((node, mac))
++    Ok((node, mac, channel))
+ }
+ 
+ impl Backend for Mediatek {
+@@ -420,7 +443,7 @@
+         },
+         None => caps.missing.push(missing(
+             "radio",
+-            "Fixed mode requires Wi-Fi connected on channel 149 (5745 MHz).",
++            "Fixed mode requires a connected, supported 2.4/5 GHz Wi-Fi channel.",
+         )),
+     }
+     caps
+@@ -458,11 +481,14 @@
+     }
+ 
+     #[test]
+-    fn fixed_mode_refuses_other_channels() {
+-        let radio = fixed_radio(5745).unwrap();
+-        assert_eq!(radio.channel, Channel(149));
+-        assert_eq!(radio.presence, Presence::Fixed);
+-        for freq in [0, 2437, 5220, 5805] {
++    fn fixed_mode_selects_associated_channel_and_rejects_invalid_bands() {
++        for channel in [1, 6, 11, 36, 44, 64, 100, 144, 149, 165, 177] {
++            let expected = Channel(channel);
++            let radio = fixed_radio(expected.freq_mhz().unwrap()).unwrap();
++            assert_eq!(radio.channel, expected);
++            assert_eq!(radio.presence, Presence::Fixed);
++        }
++        for freq in [0, 2484, 2436, 5160, 5210, 5955, 6115] {
+             assert!(fixed_radio(freq).is_err());
+         }
+         assert_eq!(Mode::Fixed.to_string(), "fixed");

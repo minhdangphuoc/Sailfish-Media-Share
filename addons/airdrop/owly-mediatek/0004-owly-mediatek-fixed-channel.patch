@@ -1,0 +1,176 @@
+--- a/crates/owly-radio/src/mediatek.rs
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -4,10 +4,10 @@
+ //! Its [`Air`] sends a frame as an nl80211 vendor command (OUI 0x000CE7,
+ //! subcommand 90) that has the firmware transmit it on the station's
+ //! channel, and receives what the firmware's ICS sniffer delivers on
+-//! `/dev/fw_log_ics`. Nothing about the radio changes: the station stays
+-//! associated on its channel, so this is [shared](crate::quirks::Mode::Shared)
+-//! placement only, and there is no monitor interface and no recovery
+-//! journal. `awdl0` is the same TAP device [`Native`] makes.
++//! `/dev/fw_log_ics`. AWDL uses Fixed presence on channel 149 with a fixed
++//! announcement schedule. The station must already be on that channel;
++//! this backend never follows an AP channel change. There is no monitor
++//! interface. `awdl0` is the same TAP device [`Native`] makes.
+ //!
+ //! `/etc/owly/radio.toml` selects it with `backend = "mediatek"`; `station`
+ //! names the interface (`wlan0` by default).
+@@ -31,7 +31,7 @@
+ use crate::injection::AWDL_IFACE;
+ use crate::native::{Native, if_index, register};
+ use crate::netlink::{Attrs, Genl};
+-use crate::probe::{missing, social_channel};
++use crate::probe::missing;
+ use crate::quirks::Mode;
+ use crate::radio::{Announce, Backend, Capabilities, Error, Link, LinkState, Status};
+ use crate::rtnl::Rtnl;
+@@ -249,13 +249,13 @@
+             supervisor,
+             stop,
+         });
+-        tracing::info!("shared mode up on {station}");
++        tracing::info!("fixed mode up on {station}, channel 149");
+         Ok(Link {
+             name: AWDL_IFACE.into(),
+             index,
+             mac,
+             addr: mac.link_local(),
+-            announce: Some(Announce::SHARED),
++            announce: Some(Announce::FIXED),
+             peers,
+             state,
+         })
+@@ -278,6 +278,15 @@
+ 
+ /// Waits for the station to have a channel AWDL can share, then starts
+ /// the node on it. Blocking.
++fn fixed_radio(freq: u32) -> Result<RadioConstraints, Error> {
++    if freq != 5745 {
++        return Err(Error::not_now(
++            "Fixed mode requires Wi-Fi connected on channel 149 (5745 MHz).",
++        ));
++    }
++    Ok(RadioConstraints { channel: Channel(149), presence: Presence::Fixed })
++}
++
+ fn start_node(
+     station: &str,
+     cfg: &RadioConfig,
+@@ -294,17 +303,10 @@
+     }
+     let Some(freq) = freq else {
+         return Err(Error::not_now(
+-            "Wi-Fi isn't connected, and AirDrop shares its channel. Connect to Wi-Fi and try again.",
++            "Fixed mode requires Wi-Fi connected on channel 149 (5745 MHz).",
+         ));
+     };
+-    // Shared placement works on any AP channel an Apple peer also uses (it adds its own AP
+-    // channel to its sequence); a social channel additionally catches peers on other networks.
+-    let channel = owly_awdl::channel::Channel::from_freq_mhz(freq)
+-        .map(|c| c.0)
+-        .ok_or_else(|| Error::not_now(crate::probe::wrong_channel(freq)))?;
+-    if social_channel(freq).is_none() {
+-        tracing::info!("channel {channel} isn't social: only peers on the same network will meet us");
+-    }
++    let radio = fixed_radio(freq)?;
+     let mac = ops
+         .mac(station)
+         .ok_or_else(|| Error::no_radio(format!("{station} has no MAC address.")))?;
+@@ -313,10 +315,6 @@
+         .ok()
+         .filter(|h| !h.is_empty())
+         .unwrap_or_else(|| "owly".into());
+-    let radio = RadioConstraints {
+-        channel: Channel(channel),
+-        presence: Presence::Share,
+-    };
+     let mut awdl = Config::new(mac, &name, radio);
+     if let Some(rate) = cfg.tx_rate.as_deref().and_then(owly_awdl::TxRate::parse) {
+         awdl.rate = rate;
+@@ -369,7 +367,7 @@
+     }
+     caps.hardware = true;
+     caps.status = Some(Status::Untested);
+-    caps.mode = Some(Mode::Shared);
++    caps.mode = Some(Mode::Fixed);
+     if !std::path::Path::new(ICS_DEVICE).exists() {
+         caps.missing.push(missing(
+             "backend",
+@@ -377,15 +375,13 @@
+         ));
+     }
+     match ops.link_freq(station) {
+-        Some(freq) => match owly_awdl::channel::Channel::from_freq_mhz(freq).map(|c| c.0) {
+-            Some(c) => caps.channel = Some(c),
+-            None => caps
+-                .missing
+-                .push(missing("radio", crate::probe::wrong_channel(freq))),
++        Some(freq) => match fixed_radio(freq) {
++            Ok(radio) => caps.channel = Some(radio.channel.0),
++            Err(error) => caps.missing.push(missing("radio", error.to_string())),
+         },
+         None => caps.missing.push(missing(
+             "radio",
+-            "Wi-Fi isn't connected, and AirDrop shares its channel.",
++            "Fixed mode requires Wi-Fi connected on channel 149 (5745 MHz).",
+         )),
+     }
+     caps
+@@ -394,6 +390,17 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn fixed_mode_refuses_other_channels() {
++        let radio = fixed_radio(5745).unwrap();
++        assert_eq!(radio.channel, Channel(149));
++        assert_eq!(radio.presence, Presence::Fixed);
++        for freq in [0, 2437, 5220, 5805] {
++            assert!(fixed_radio(freq).is_err());
++        }
++        assert_eq!(Mode::Fixed.to_string(), "fixed");
++    }
+ 
+     #[test]
+     fn a_vendor_command_carries_the_frame() {
+--- a/crates/owly-radio/src/quirks.rs
++++ b/crates/owly-radio/src/quirks.rs
+@@ -60,6 +60,9 @@
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "kebab-case")]
+ pub enum Mode {
++    /// Dedicated fixed AWDL schedule, selected by the MediaTek backend only.
++    #[serde(skip_deserializing)]
++    Fixed,
+     /// AWDL on the AP's channel, with Wi-Fi left connected.
+     Shared,
+     /// Wi-Fi down for the session, an ad-hoc cell or hidden AP in its place.
+@@ -71,6 +74,7 @@
+ impl fmt::Display for Mode {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.write_str(match self {
++            Mode::Fixed => "fixed",
+             Mode::Shared => "shared",
+             Mode::Exclusive => "exclusive",
+             Mode::ActiveMonitor => "active-monitor",
+--- a/crates/owly-radio/src/injection/setup.rs
++++ b/crates/owly-radio/src/injection/setup.rs
+@@ -45,6 +45,7 @@
+         station,
+     };
+     let result = match s.station.quirk.mode {
++        Mode::Fixed => Err(Error::not_now("Fixed mode requires the MediaTek backend.")),
+         Mode::Shared => s.shared(),
+         Mode::Exclusive | Mode::ActiveMonitor => s.exclusive(),
+     };
+--- a/crates/owly-radio/src/probe.rs
++++ b/crates/owly-radio/src/probe.rs
+@@ -271,6 +271,7 @@
+         return caps;
+     }
+     match station.quirk.mode {
++        Mode::Fixed => caps.missing.push(missing("backend", "Fixed mode requires the MediaTek backend.")),
+         Mode::Shared => match ops.link_freq(&station.name) {
+             None => caps.missing.push(missing(
+                 "radio",

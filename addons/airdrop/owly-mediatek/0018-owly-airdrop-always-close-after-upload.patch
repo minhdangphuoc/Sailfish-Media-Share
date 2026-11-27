@@ -1,0 +1,142 @@
+--- a/crates/owly-airdrop/src/proto/receiver.rs	2026-11-12 16:20:37.508195019 +0200
++++ b/crates/owly-airdrop/src/proto/receiver.rs	2026-11-12 16:35:14.702034001 +0200
+@@ -352,8 +352,8 @@
+     }
+ 
+     /// For an upload that has started: the body bytes (compressed archive)
+-    /// decoded so far, and the body's `Content-Length`, or `None` when it's
+-    /// chunked.
++    /// decoded so far, and the body's `Content-Length` or, for a chunked body, the
++    /// sender's `TotalBytes` header when it gave one (else `None`).
+     pub fn upload_progress(&self) -> Option<(u64, Option<u64>)> {
+         self.slots.upload.then_some((self.upload_received, self.upload_total))
+     }
+@@ -659,13 +659,14 @@
+                     return true;
+                 }
+                 self.events.push_back(Event::SetTimer(None));
+-                if self.quirky && self.config.rx_quirks.close_after_drain {
+-                    self.close_now();
+-                } else {
+-                    // The state is already closed here, so this emits no
+-                    // `Event::Close`: the caller isn't told to close.
+-                    self.close();
+-                }
++                // Close from this side once the body's remainder has been read. Until
++                // 2026-11 this was only done for connections with `close_after_drain`;
++                // without it a chunked upload was answered with `Connection: close`
++                // but never closed (the state is already `Closed` inside `step`, so a
++                // plain `close()` emits nothing), and a legacy iPad sender kept waiting
++                // and re-sent small files (device A/B, 2026-11-12). `close_now` fixes
++                // that for every sender.
++                self.close_now();
+                 true
+             }
+             State::Lingering => {
+@@ -922,9 +923,16 @@
+         self.slots.upload = true;
+         self.upload_head = Some(describe_upload_head(&head));
+         self.upload_received = 0;
++        // The body's length when it has one; otherwise the sender's `TotalBytes` header
++        // (an iPad's chunked upload announces its size there, and its /Ask has no
++        // FileSize). It is the sender's claim, so only ever used for display.
+         self.upload_total = match head.body {
+             http::BodyKind::Length(n) => Some(n),
+-            _ => None,
++            _ => head
++                .headers
++                .get("TotalBytes")
++                .and_then(|v| v.trim().parse::<u64>().ok())
++                .filter(|n| *n > 0),
+         };
+         // UP-3.
+         if head.expect_continue {
+@@ -1022,12 +1030,15 @@
+ /// body or tie it to its `/Ask`, and only the names of the rest, which can
+ /// hold tokens. The sender's bytes, so escaped and cut short (SEC-4).
+ fn describe_upload_head(head: &RequestHead) -> String {
+-    const SHOWN: [&str; 5] = [
++    const SHOWN: [&str; 6] = [
+         "Content-Length",
+         "Transfer-Encoding",
+         "Content-Type",
+         "Expect",
+         "TransferID",
++        // A number (the sender's idea of the uncompressed total, or 0): logged to see
++        // whether an iOS sender announces a size the app could show.
++        "TotalBytes",
+     ];
+     let mut out = String::new();
+     for name in SHOWN {
+@@ -1104,6 +1115,28 @@
+     }
+ 
+     #[test]
++    fn a_chunked_upload_takes_its_total_from_the_totalbytes_header() {
++        for (header, want) in [("TotalBytes: 29121123\r\n", Some(29121123)), ("TotalBytes: 0\r\n", None), ("TotalBytes: abc\r\n", None), ("", None)] {
++            let mut connection = accepted();
++            connection.receive(
++                format!(
++                    "POST /Upload HTTP/1.1\r\nContent-Type: application/x-cpio\r\n{header}Transfer-Encoding: chunked\r\n\r\n"
++                )
++                .as_bytes(),
++            );
++            drain(&mut connection);
++            assert_eq!(connection.upload_progress(), Some((0, want)), "{header}");
++        }
++        // A Content-Length wins over the header.
++        let mut connection = accepted();
++        connection.receive(
++            b"POST /Upload HTTP/1.1\r\nContent-Type: application/x-cpio\r\nTotalBytes: 5\r\nContent-Length: 1000\r\n\r\n",
++        );
++        drain(&mut connection);
++        assert_eq!(connection.upload_progress(), Some((0, Some(1000))));
++    }
++
++    #[test]
+     fn upload_progress_has_no_total_for_a_chunked_body() {
+         let mut connection = accepted();
+         connection.receive(
+@@ -1316,10 +1349,10 @@
+         let events = run(&mut connection, Some(Duration::from_millis(60)));
+         assert_eq!(sent(&events), [String::from_utf8_lossy(PLAIN_OK)]);
+         assert_eq!(timers(&events), [Some(DRAIN_TIMEOUT)]);
+-        // The body's end is read, but nothing tells the caller to close:
+-        // the driver holds the socket until its idle timeout.
++        // Once the body's end is read the receiver closes from its side (a legacy iPad
++        // sender re-sent small files while it never did), once only.
+         connection.receive(&http::chunk(b""));
+-        assert_eq!(run(&mut connection, None), [Event::SetTimer(None)]);
++        assert_eq!(run(&mut connection, None), [Event::SetTimer(None), Event::Close]);
+         connection.receive_eof();
+         assert_eq!(run(&mut connection, None), []);
+ 
+@@ -1555,7 +1588,7 @@
+             Some(
+                 "Content-Length absent, Transfer-Encoding \"chunked\", Content-Type \
+                  \"application/x-cpio\", Expect \"100-continue\", TransferID absent, \
+-                 other headers [User-Agent, SenderPushToken]"
++                 TotalBytes absent, other headers [User-Agent, SenderPushToken]"
+             )
+         );
+         assert_eq!(connection.upload_body_ended(), None);
+--- a/crates/owly-airdrop/src/driver/receiver.rs	2026-11-12 16:20:37.509080741 +0200
++++ b/crates/owly-airdrop/src/driver/receiver.rs	2026-11-12 16:22:08.601533766 +0200
+@@ -1099,14 +1099,13 @@
+     }
+ 
+     #[tokio::test]
+-    async fn a_resend_is_saved_twice_by_default() {
++    async fn a_resend_is_saved_twice_unless_dedupe_resend_is_on() {
+         let (addr, mut events, dir) = serve("").await;
+         for _ in 0..2 {
+             let (ask, upload, closed) = legacy_transfer(addr, &mut events, true).await;
+             assert_eq!((ask.as_str(), upload.as_str()), ("200", "200"));
+-            // A chunked upload is answered but not closed (see
+-            // `close_after_drain`).
+-            assert!(!closed);
++            // A chunked upload is answered and then closed from this side.
++            assert!(closed);
+             next_received(&mut events).await;
+         }
+         assert_eq!(saved(&dir), ["a (1).txt", "a.txt"]);

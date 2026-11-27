@@ -1,0 +1,154 @@
+--- a/include/nic/nic_rx.h
++++ b/include/nic/nic_rx.h
+@@ -1894,6 +1894,7 @@
+ 	const uint8_t *bssid);
+ void nicRxAwdlDiagEnd(struct ADAPTER *ad);
+ void nicRxAwdlDiagDrop(struct ADAPTER *ad, struct SW_RFB *rfb);
++void nicRxAwdlProbe(struct ADAPTER *ad, struct SW_RFB *rfb, uint8_t stage);
+ void nicRxAwdlEvent(struct ADAPTER *ad, uint8_t ucEvent, uint8_t ucChannel,
+ 	uint8_t ucBand, uint16_t u2DwellMs);
+ #endif
+--- a/nic/nic_rx.c
++++ b/nic/nic_rx.c
+@@ -2000,6 +2000,9 @@
+ 
+ 		switch (prRetSwRfb->eDst) {
+ 		case RX_PKT_DESTINATION_HOST:
++#if CFG_SUPPORT_ICS
++			nicRxAwdlProbe(prAdapter, prRetSwRfb, 2);
++#endif
+ 			ret = nicRxProcessPacketToHost(prAdapter,
+ 					prRetSwRfb);
+ #if CFG_SUPPORT_WIFI_SYSDVT
+@@ -2031,6 +2034,9 @@
+ 			break;
+ 
+ 		case RX_PKT_DESTINATION_NULL:
++#if CFG_SUPPORT_ICS
++			nicRxAwdlProbe(prAdapter, prRetSwRfb, 3);
++#endif
+ 			nicRxReturnRFB(prAdapter, prRetSwRfb);
+ 			RX_INC_CNT(prRxCtrl,
+ 				RX_DST_NULL_DROP_COUNT);
+@@ -2185,6 +2191,7 @@
+ 	struct ADAPTER *owner;
+ 	uint32_t epoch, total, attempted, written, failed, capped, unclassified;
+ 	uint32_t type[64], flags[7];
++	uint32_t probe[4], probe_logged;
+ 	uint8_t own[6], bssid[6];
+ };
+ static struct AWDL_RX_DIAG_STATE awdl_diag;
+@@ -2198,6 +2205,75 @@
+ 
+ 	return base && pos >= base && count <= maximum &&
+ 		pos - base <= count && length <= count - (pos - base);
++}
++
++/* Numbered test packets only; no changes to buffers, flags or disposition. */
++void nicRxAwdlProbe(struct ADAPTER *ad, struct SW_RFB *rfb, uint8_t stage)
++{
++	const uint8_t *frame, *ip, *udp, *body;
++	uint32_t epoch, maximum, seq, dw2 = 0, i, tag[2] = {0};
++	uint8_t dw2_valid = 0;
++	uint16_t ihl, length, port, ipid;
++	unsigned long flags;
++
++	if (!ad || !rfb || stage > 3 || READ_ONCE(awdl_diag.owner) != ad)
++		return;
++	epoch = READ_ONCE(awdl_diag.epoch);
++	maximum = RX_GET_PACKET_MAX_SIZE(ad);
++	frame = rfb->pvHeader;
++	length = rfb->u2PacketLen;
++	if (!rfb->fgHdrTran || length < 554 || length > 1600 ||
++	    !awdl_diag_span(rfb, frame, length, maximum) ||
++	    frame[12] != 8 || frame[13] != 0)
++		return;
++	ip = frame + 14;
++	ihl = (ip[0] & 15) * 4;
++	if ((ip[0] >> 4) != 4 || ip[9] != 17 || ihl < 20 ||
++	    length < 14 + ihl + 520 ||
++	    (((ip[6] << 8) | ip[7]) & 0x3fff) ||
++	    ((ip[2] << 8) | ip[3]) != ihl + 520)
++		return;
++	udp = ip + ihl;
++	port = (udp[0] << 8) | udp[1];
++	body = udp + 8;
++	if ((port != 41494 && port != 41495) ||
++	    ((udp[4] << 8) | udp[5]) != 520 ||
++	    kalMemCmp(body, "AWDLUDP1", 8))
++		return;
++	for (i = 8; i < 24; i++) {
++		if (!((body[i] >= '0' && body[i] <= '9') ||
++		      (body[i] >= 'a' && body[i] <= 'f')))
++			return;
++		tag[(i - 8) / 8] = (tag[(i - 8) / 8] << 4) |
++			(body[i] <= '9' ? body[i] - '0' : body[i] - 'a' + 10);
++	}
++	seq = ((uint32_t)body[24] << 24) | ((uint32_t)body[25] << 16) |
++		((uint32_t)body[26] << 8) | body[27];
++	if (seq >= 600)
++		return;
++	for (i = 28; i < 512; i++)
++		if (body[i] != (uint8_t)((seq + i) % 251))
++			return;
++	ipid = (ip[4] << 8) | ip[5];
++	if (rfb->prRxStatus && awdl_diag_span(rfb, rfb->prRxStatus, 12, maximum)) {
++		WLAN_GET_FIELD_32((const uint8_t *)rfb->prRxStatus + 8, &dw2);
++		dw2_valid = 1;
++	}
++	spin_lock_irqsave(&awdl_diag_lock, flags);
++	if (awdl_diag.owner != ad || awdl_diag.epoch != epoch)
++		goto out;
++	awdl_diag.probe[stage]++;
++	if (awdl_diag.probe_logged >= 256)
++		goto out;
++	awdl_diag.probe_logged++;
++	DBGLOG(INIT, INFO,
++		"AWDL probe v=1 epoch=%u n=%u stage=%u seq=%u ipid=%u "
++		"fmt=%u data=%u reorder=%u wlan=%u sta=%u dv=%u dw2=0x%08x tag=%08x%08x\n",
++		epoch, awdl_diag.probe_logged, stage, seq, ipid,
++		rfb->ucPayloadFormat, rfb->fgDataFrame, rfb->fgReorderBuffer,
++		rfb->ucWlanIdx, rfb->ucStaRecIdx, dw2_valid, dw2, tag[0], tag[1]);
++ out:
++	spin_unlock_irqrestore(&awdl_diag_lock, flags);
+ }
+ 
+ /* awdl_diag_lock -> ICS writer lock; no reverse path. */
+@@ -2222,6 +2298,15 @@
+ 		WLAN_SET_FIELD_32(rec.body + 40 + 4 * i, awdl_diag.type[i]);
+ 	for (i = 0; i < 7; i++)
+ 		WLAN_SET_FIELD_32(rec.body + 296 + 4 * i, awdl_diag.flags[i]);
++	if (end)
++		DBGLOG(INIT, INFO,
++			"AWDL probe end v=1 epoch=%u ingress=%u sanity=%u "
++			"host=%u null=%u logged=%u\n",
++			awdl_diag.epoch, awdl_diag.probe[0], awdl_diag.probe[1],
++			awdl_diag.probe[2], awdl_diag.probe[3], awdl_diag.probe_logged);
++	else
++		DBGLOG(INIT, INFO, "AWDL probe begin v=1 epoch=%u cap=256\n",
++			awdl_diag.epoch);
+ 	/* Missing begin/end is a failed evidence gate, never a zero-event summary. */
+ 	kalIcsWrite(ad->prGlueInfo, (char *)&rec, sizeof(rec.hdr) + sizeof(rec.body));
+ }
+@@ -2514,6 +2599,9 @@
+ #endif /* CFG_SUPPORT_FRAG_AGG_VALIDATION */
+ 
+ 	nicRxFillRFB(prAdapter, prSwRfb);
++#if CFG_SUPPORT_ICS
++	nicRxAwdlProbe(prAdapter, prSwRfb, 0);
++#endif
+ 
+ #if CFG_WIFI_SW_CIPHER_MISMATCH
+ 	if (prSwRfb->prStaRec &&
+@@ -2546,6 +2634,11 @@
+ 			"%s:: no nic_rxd_sanity_check??\n", __func__);
+ 		fgDrop = TRUE;
+ 	}
++
++#if CFG_SUPPORT_ICS
++	if (fgDrop)
++		nicRxAwdlProbe(prAdapter, prSwRfb, 1);
++#endif
+ 
+ 	if (fgDrop && prRxStatus->ucWlanIdx >= WTBL_SIZE &&
+ 			HAL_RX_STATUS_IS_LLC_MIS(prRxStatus))

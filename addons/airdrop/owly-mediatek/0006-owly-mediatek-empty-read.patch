@@ -1,0 +1,48 @@
+--- a/crates/owly-radio/src/mediatek.rs
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -88,6 +88,14 @@
+     }
+ }
+ 
++// This character device returns zero for an empty ring, not end-of-stream.
++fn read_ics(fd: &OwnedFd, bytes: &mut [u8]) -> io::Result<usize> {
++    match nix::unistd::read(fd, bytes)? {
++        0 => Err(io::ErrorKind::WouldBlock.into()),
++        n => Ok(n),
++    }
++}
++
+ impl Air for MediatekAir {
+     async fn recv(&mut self) -> io::Result<Received> {
+         loop {
+@@ -95,9 +103,8 @@
+                 return Ok(rx);
+             }
+             let mut guard = self.ics.readable().await?;
+-            let read = guard.try_io(|fd| Ok(nix::unistd::read(fd.get_ref(), &mut self.buf)?));
++            let read = guard.try_io(|fd| read_ics(fd.get_ref(), &mut self.buf));
+             match read {
+-                Ok(Ok(0)) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                 Ok(Ok(n)) => {
+                     for (bytes, rssi) in self.stream.feed(&self.buf[..n]) {
+                         self.pending.push_back(Received { bytes, rssi: (rssi != i8::MIN).then_some(rssi) });
+@@ -415,6 +422,19 @@
+     use super::*;
+ 
+     #[test]
++    fn empty_ics_read_waits_and_preserves_real_errors() {
++        let (reader, writer) = nix::unistd::pipe().unwrap();
++        nix::unistd::write(&writer, b"ics").unwrap();
++        drop(writer);
++        let mut bytes = [0; 8];
++        assert_eq!(read_ics(&reader, &mut bytes).unwrap(), 3);
++        assert_eq!(&bytes[..3], b"ics");
++        assert_eq!(read_ics(&reader, &mut bytes).unwrap_err().kind(), io::ErrorKind::WouldBlock);
++        let (_, write_only) = nix::unistd::pipe().unwrap();
++        assert_eq!(read_ics(&write_only, &mut bytes).unwrap_err().raw_os_error(), Some(nix::libc::EBADF));
++    }
++
++    #[test]
+     fn connected_bss_frequency_accepts_device_iw_format() {
+         for value in ["5745", "5745.0", "5745.00"] {
+             let link = format!("Connected to 00:11:22:33:44:55 (on wlan0)\n\tfreq: {value}\n");

@@ -1,0 +1,112 @@
+--- a/crates/owly-airdrop/src/driver/sender.rs
++++ b/crates/owly-airdrop/src/driver/sender.rs
+@@ -32,6 +32,7 @@
+ /// A write the receiver doesn't take in this long fails the transfer, so a
+ /// receiver that stops reading can't hold the sender forever (SEC-10).
+ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
++const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+ 
+ /// What to send.
+ #[derive(Debug, Clone)]
+@@ -100,7 +101,7 @@
+         })
+         .await
+         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+-        let _ = tls.shutdown().await;
++        let _ = timeout(CLOSE_TIMEOUT, tls.shutdown()).await;
+         Ok(sender::parse_discover_response(&response))
+     }
+ 
+@@ -114,6 +115,8 @@
+         receiver_flags: u32,
+         events: Option<mpsc::UnboundedSender<Event>>,
+     ) -> io::Result<Outcome> {
++        let started = Instant::now();
++        tracing::info!(phase = "prepare", "AirDrop sender");
+         let compressor = compressor(receiver_flags);
+         let (offer, archive) = match payload {
+             Payload::Urls(urls) => (Offer::Urls(urls.clone()), None),
+@@ -127,6 +130,8 @@
+             }
+         };
+         let transfer_id = uuid_v4()?;
++        tracing::info!(%transfer_id, phase = "ask", prepare_ms = started.elapsed().as_millis() as u64,
++            archive_bytes = archive.as_ref().map(|(_, len)| *len), "AirDrop sender");
+         let body = archive.as_ref().map(|(_, len)| (compressor, *len));
+         let mut transfer = Transfer::new(&self.config, &transfer_id, &offer, body);
+         let mut archive = archive.map(|(file, _)| tokio::fs::File::from_std(file));
+@@ -153,18 +158,18 @@
+                     }
+                     Action::SendUpload(head) => {
+                         let file = archive.as_mut().expect("a file share has an archive");
+-                        match upload(&mut tls, &head, file, events.as_ref()).await {
+-                            Ok(()) => transfer.upload_sent(),
+-                            Err(e) => {
+-                                // The receiver may have refused and closed;
+-                                // its response, if any, says why.
+-                                tracing::debug!("upload write failed: {e}");
+-                                transfer.upload_sent();
+-                            }
++                        if let Err(e) = upload(&mut tls, &head, file, events.as_ref()).await {
++                            tracing::warn!(%transfer_id, phase = "upload-failed", error = %e, "AirDrop sender");
++                            // Drop the connection rather than pretending the body completed.
++                            return Err(e);
+                         }
++                        transfer.upload_sent();
++                        tracing::info!(%transfer_id, phase = "await-response", elapsed_ms = started.elapsed().as_millis() as u64, "AirDrop sender");
+                     }
+                     Action::Done(outcome) => {
+-                        let _ = tls.shutdown().await;
++                        tracing::info!(%transfer_id, phase = "finished", elapsed_ms = started.elapsed().as_millis() as u64,
++                            result = ?outcome, "AirDrop sender");
++                        let _ = timeout(CLOSE_TIMEOUT, tls.shutdown()).await;
+                         return Ok(outcome);
+                     }
+                 }
+@@ -219,7 +224,8 @@
+         if n == 0 {
+             break;
+         }
+-        write(stream, &buf[..n]).await?;
++        write(stream, &buf[..n]).await.map_err(|e| io::Error::new(e.kind(),
++            format!("upload stopped after {sent} of {total} bytes: {e}")))?;
+         sent += n as u64;
+         if let Some(events) = events {
+             let _ = events.send(Event::Progress(Progress { sent, total }));
+@@ -464,6 +470,24 @@
+         assert_eq!(started.elapsed(), WRITE_TIMEOUT);
+     }
+ 
++    #[tokio::test(start_paused = true)]
++    async fn partial_upload_reports_failure_without_final_progress() {
++        let mut body = tempfile::tempfile().unwrap();
++        body.write_all(&vec![0; 128 << 10]).unwrap();
++        body.rewind().unwrap();
++        let mut body = tokio::fs::File::from_std(body);
++        // One chunk fits; the next cannot be written because nobody reads.
++        let (mut stream, _peer) = tokio::io::duplex((64 << 10) + 4);
++        let (tx, mut rx) = mpsc::unbounded_channel();
++        let error = upload(&mut stream, b"head", &mut body, Some(&tx)).await.unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
++        assert!(error.to_string().contains("65536 of 131072 bytes"));
++        let Event::Progress(progress) = rx.try_recv().unwrap() else { panic!() };
++        assert_eq!(progress.sent, 65536);
++        assert_eq!(progress.total, 131072);
++        assert!(rx.try_recv().is_err());
++    }
++
+     // spec: UP-1b, MDNS-5
+     #[test]
+     fn gzip_only_for_a_receiver_whose_flags_leave_out_dvzip() {
+--- a/crates/owly-airdrop/src/proto/sender.rs
++++ b/crates/owly-airdrop/src/proto/sender.rs
+@@ -412,6 +412,9 @@
+     }
+ 
+     fn response(&mut self, response: Response) {
++        #[cfg(feature = "tokio")]
++        tracing::info!(transfer_id = %self.transfer_id, phase = ?self.state,
++            http_status = response.status, "AirDrop receiver response");
+         match self.state {
+             State::Asking if response.status == 200 => {
+                 self.actions.push_back(Action::SetTimer(None));

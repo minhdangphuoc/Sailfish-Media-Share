@@ -1,0 +1,805 @@
+--- a/crates/owly-airdrop/src/driver/mdns.rs
++++ b/crates/owly-airdrop/src/driver/mdns.rs
+@@ -4,17 +4,21 @@
+ 
+ use std::io;
+ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+-use std::time::Instant;
++use std::time::{Duration, Instant};
+ 
+ use socket2::{Domain, Protocol, Socket, Type};
+ use tokio::net::UdpSocket;
+ use tokio::sync::{mpsc, oneshot};
+-use tokio::time::sleep;
++use tokio::time::{interval, sleep};
+ 
+ use crate::proto::mdns::{
+-    self, Announcer, Browser, Burst, MDNS_GROUP, MDNS_PORT, Message, Service,
++    self, Announcer, Browser, Burst, MDNS_GROUP, MDNS_PORT, Message, ResponderStats, Service,
+ };
+ 
++/// How often the responder logs what it has sent and heard, when that
++/// changed.
++const STATS_EVERY: Duration = Duration::from_secs(10);
++
+ /// DNS-SD on the interface with this scope ID.
+ #[derive(Debug, Clone)]
+ pub struct Mdns {
+@@ -25,6 +29,29 @@
+ /// A registered service, withdrawn when dropped.
+ pub struct Registration {
+     _stop: oneshot::Sender<()>,
++    control: mpsc::UnboundedSender<Control>,
++}
++
++/// What a running responder can be told.
++enum Control {
++    AnnounceNow,
++    SetBurst(Option<Burst>),
++}
++
++impl Registration {
++    /// Starts the announcement schedule over, so the next copy goes out now
++    /// and a whole burst follows: for a peer that has just appeared and
++    /// would otherwise wait out the pause. Does nothing once withdrawn.
++    pub fn announce_now(&self) {
++        let _ = self.control.send(Control::AnnounceNow);
++    }
++
++    /// Changes the burst of the running registration, and restarts it. The
++    /// service stays published: no goodbye goes out, so a peer keeps its
++    /// listing across the change (MDNS-7).
++    pub fn set_burst(&self, burst: Option<Burst>) {
++        let _ = self.control.send(Control::SetBurst(burst));
++    }
+ }
+ 
+ /// A running browse, which stops when dropped.
+@@ -54,9 +81,13 @@
+     pub async fn register(&self, service: Service) -> io::Result<Registration> {
+         let socket = self.socket()?;
+         let (stop, stopped) = oneshot::channel::<()>();
++        let (control, commands) = mpsc::unbounded_channel();
+         let this = self.clone();
+-        tokio::spawn(async move { this.respond(socket, service, stopped).await });
+-        Ok(Registration { _stop: stop })
++        tokio::spawn(async move { this.respond(socket, service, stopped, commands).await });
++        Ok(Registration {
++            _stop: stop,
++            control,
++        })
+     }
+ 
+     /// Browses `_airdrop._tcp` until the browse is dropped (MDNS-6).
+@@ -107,35 +138,93 @@
+         socket: UdpSocket,
+         service: Service,
+         mut stopped: oneshot::Receiver<()>,
++        mut commands: mpsc::UnboundedReceiver<Control>,
+     ) {
+         let group = self.group();
+         let announcement = service.announcement();
+         let mut announcer = Announcer::new(self.burst, Instant::now());
++        let mut stats = ResponderStats::default();
++        let mut logged = stats.clone();
++        let mut every = interval(STATS_EVERY);
+         let mut buf = vec![0; mdns::MAX_MESSAGE];
++        tracing::info!(
++            instance = %service.instance,
++            host = %service.host,
++            port = service.port,
++            addr = %service.addr,
++            flags = format_args!("{:#x}", service.flags),
++            burst = ?self.burst,
++            "mDNS: publishing _airdrop._tcp"
++        );
+         loop {
+             let next = announcer.next_timer();
+             let wait = next.map(|at| at.saturating_duration_since(Instant::now()));
+             tokio::select! {
+                 _ = &mut stopped => break,
++                command = commands.recv() => match command {
++                    Some(Control::AnnounceNow) => announcer.restart(Instant::now()),
++                    Some(Control::SetBurst(burst)) => {
++                        tracing::debug!(?burst, "mDNS: announce burst changed");
++                        announcer.set_burst(burst, Instant::now());
++                    }
++                    // The registration was dropped.
++                    None => break,
++                },
+                 () = sleep(wait.unwrap_or_default()), if wait.is_some() => {
+                     if announcer.on_timer(Instant::now()) {
+-                        let _ = socket.send_to(&announcement, group).await;
++                        match socket.send_to(&announcement, group).await {
++                            Ok(_) => {
++                                stats.announce_result(true);
++                            }
++                            Err(e) => {
++                                if stats.announce_result(false) {
++                                    tracing::warn!(
++                                        refused = stats.announce_errors,
++                                        "mDNS: announcement not sent: {e}"
++                                    );
++                                }
++                            }
++                        }
++                    }
++                }
++                _ = every.tick() => {
++                    if stats != logged {
++                        tracing::info!("mDNS: {}", stats.summary());
++                        logged = stats.clone();
+                     }
+                 }
+                 received = socket.recv_from(&mut buf) => {
+                     let Ok((n, from)) = received else { continue };
+                     let Some(from) = self.on_this_link(from) else { continue };
++                    // Our own browser shares this port and sends from our
++                    // address; it says nothing about other nodes.
++                    let own = *from.ip() == service.addr;
+                     let Ok(query) = Message::decode(&buf[..n]) else { continue };
+-                    let Some(reply) = service.answer(&query, from.port() != MDNS_PORT) else { continue };
++                    let reply = service.answer(&query, from.port() != MDNS_PORT);
++                    if !own && !query.response {
++                        let ours = service.asks_about(&query);
++                        if stats.heard_query(*from.ip(), ours, reply.is_some()) {
++                            tracing::info!(
++                                %from,
++                                about_us = ours,
++                                questions = query.questions.len(),
++                                "mDNS: first query from this node"
++                            );
++                        }
++                    }
++                    let Some(reply) = reply else { continue };
+                     let to = if reply.unicast { from } else { group };
+                     // RFC 6762 §6: a short random delay for shared records
+                     // isn't needed with one responder per link.
+-                    let _ = socket.send_to(&reply.message, to).await;
++                    if let Err(e) = socket.send_to(&reply.message, to).await {
++                        tracing::debug!(%to, "mDNS: reply not sent: {e}");
++                    }
+                 }
+             }
+         }
+         // Withdraw the records (RFC 6762 §10.1).
+         let _ = socket.send_to(&service.goodbye(), group).await;
++        tracing::info!("mDNS: withdrawn; {}", stats.summary());
+     }
+ 
+     async fn browse_loop(
+--- a/crates/owly-airdrop/src/driver/receiver.rs
++++ b/crates/owly-airdrop/src/driver/receiver.rs
+@@ -106,6 +106,30 @@
+     events: mpsc::Sender<ReceiverEvent>,
+     ids: Arc<AtomicU64>,
+     slots: Arc<Mutex<Slots>>,
++    seen: Arc<Mutex<SeenPeers>>,
++}
++
++/// Addresses that have connected, so the first contact from each is logged
++/// where later ones aren't. It tells an owner whether a device ever reached
++/// the receiver. Bounded: the oldest is forgotten.
++#[derive(Default)]
++struct SeenPeers(Vec<Ipv6Addr>);
++
++/// The most addresses [`SeenPeers`] holds.
++const MAX_SEEN: usize = 64;
++
++impl SeenPeers {
++    /// True the first time `ip` is seen.
++    fn first_contact(&mut self, ip: Ipv6Addr) -> bool {
++        if self.0.contains(&ip) {
++            return false;
++        }
++        if self.0.len() >= MAX_SEEN {
++            self.0.remove(0);
++        }
++        self.0.push(ip);
++        true
++    }
+ }
+ 
+ /// The connections being served. When every slot is taken, a new connection
+@@ -201,6 +225,7 @@
+                 events,
+                 ids: Arc::new(AtomicU64::new(1)),
+                 slots: Arc::default(),
++                seen: Arc::default(),
+             },
+             rx,
+         ))
+@@ -237,6 +262,13 @@
+                 slots: self.slots.clone(),
+                 key,
+             };
++            // The first contact from an address is the line that says an
++            // Apple device reached this receiver at all.
++            if self.seen.lock().unwrap().first_contact(*peer.ip()) {
++                tracing::info!(%peer, "AirDrop receiver: first connection from this address");
++            } else {
++                tracing::debug!(%peer, "AirDrop receiver: connection");
++            }
+             let task = Task {
+                 acceptor: self.acceptor.clone(),
+                 options: self.options.clone(),
+@@ -271,6 +303,47 @@
+     )
+ }
+ 
++/// What `/Discover` carried, for the log. Every string is the sender's, so
++/// it's escaped and cut short (SEC-4). Says what kind of sender asked: one
++/// with a validation record is signed in to iCloud, which a Contacts Only
++/// receiver would check.
++fn describe_discover(request: &DiscoverRequest) -> String {
++    fn short(s: &Option<String>) -> String {
++        match s {
++            Some(s) => format!("{:?}", s.chars().take(64).collect::<String>()),
++            None => "absent".into(),
++        }
++    }
++    format!(
++        "SenderRecordData {}, SenderID {}, SenderComputerName {}, SenderModelName {}",
++        match &request.sender_record {
++            Some(r) => format!("{} bytes", r.len()),
++            None => "absent".into(),
++        },
++        short(&request.sender_id),
++        short(&request.sender_computer_name),
++        short(&request.sender_model_name),
++    )
++}
++
++/// What a failed TLS handshake most likely means, for the log.
++fn handshake_hint(e: &io::Error) -> &'static str {
++    match e.kind() {
++        io::ErrorKind::TimedOut => {
++            "connected but never finished the handshake: the peer stalled or its frames stopped arriving"
++        }
++        io::ErrorKind::ConnectionReset
++        | io::ErrorKind::ConnectionAborted
++        | io::ErrorKind::BrokenPipe => {
++            "the peer closed during the handshake: it may not accept our certificate, or the link dropped"
++        }
++        io::ErrorKind::UnexpectedEof => {
++            "the peer closed before sending a full handshake: it probed the port and left"
++        }
++        _ => "a TLS error: see the message",
++    }
++}
++
+ struct Task {
+     acceptor: TlsAcceptor,
+     options: Arc<Options>,
+@@ -283,9 +356,27 @@
+ impl Task {
+     async fn run(self, stream: TcpStream, held: &Held) -> io::Result<()> {
+         stream.set_nodelay(true)?;
+-        let mut tls = timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream))
+-            .await
+-            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
++        let mut tls = match timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await {
++            Ok(Ok(tls)) => tls,
++            Ok(Err(e)) => {
++                tracing::info!(peer = %self.peer, "TLS handshake failed: {e} ({})", handshake_hint(&e));
++                return Err(e);
++            }
++            Err(_) => {
++                let e = io::Error::from(io::ErrorKind::TimedOut);
++                tracing::info!(peer = %self.peer, "TLS handshake failed: {e} ({})", handshake_hint(&e));
++                return Err(e);
++            }
++        };
++        {
++            let (_, session) = tls.get_ref();
++            tracing::debug!(
++                peer = %self.peer,
++                version = ?session.protocol_version(),
++                client_certificate = session.peer_certificates().is_some_and(|c| !c.is_empty()),
++                "TLS established"
++            );
++        }
+         let mut conn = Connection::new(self.config.clone());
+         let mut buf = vec![0; 64 << 10];
+         let mut timer: Option<Instant> = None;
+@@ -313,6 +404,11 @@
+                     }
+                     Event::SetTimer(after) => timer = after.map(|d| Instant::now() + d),
+                     Event::Discovered(request) => {
++                        tracing::info!(
++                            peer = %self.peer,
++                            "/Discover answered as Everyone: {}",
++                            describe_discover(&request)
++                        );
+                         let _ = self.events.try_send(ReceiverEvent::Discovered {
+                             peer: self.peer,
+                             request,
+@@ -546,4 +642,46 @@
+         assert_eq!(slots.admit(addr(1), 16), None);
+         assert!(slots.admit(addr(2), 16).is_some());
+     }
++
++    #[test]
++    fn the_first_contact_from_each_address_is_marked() {
++        let mut seen = SeenPeers::default();
++        assert!(seen.first_contact(addr(1)));
++        assert!(!seen.first_contact(addr(1)));
++        assert!(seen.first_contact(addr(2)));
++        // Bounded: the oldest is forgotten and counts as new again.
++        for n in 3..3 + MAX_SEEN as u16 {
++            seen.first_contact(addr(n));
++        }
++        assert_eq!(seen.0.len(), MAX_SEEN);
++        assert!(seen.first_contact(addr(1)));
++    }
++
++    // spec: DISC-2, SEC-4
++    #[test]
++    fn discover_log_escapes_and_truncates_the_senders_strings() {
++        let request = DiscoverRequest {
++            sender_record: Some(vec![0; 1234]),
++            sender_computer_name: Some("evil\nname\u{1b}[31m".into()),
++            sender_model_name: None,
++            sender_id: Some("x".repeat(500)),
++        };
++        let line = describe_discover(&request);
++        assert!(line.contains("SenderRecordData 1234 bytes"));
++        assert!(line.contains("SenderModelName absent"));
++        assert!(!line.contains('\n') && !line.contains('\u{1b}'));
++        assert!(line.contains(r"evil\nname"));
++        // 64 characters of the ID and its quotes, not 500.
++        assert!(line.len() < 300, "{}", line.len());
++        assert!(describe_discover(&DiscoverRequest::default()).contains("SenderRecordData absent"));
++    }
++
++    #[test]
++    fn handshake_hints_name_the_likely_cause() {
++        let hint = |kind| handshake_hint(&io::Error::from(kind));
++        assert!(hint(io::ErrorKind::TimedOut).contains("never finished"));
++        assert!(hint(io::ErrorKind::ConnectionReset).contains("certificate"));
++        assert!(hint(io::ErrorKind::UnexpectedEof).contains("probed"));
++        assert!(hint(io::ErrorKind::InvalidData).contains("TLS error"));
++    }
+ }
+--- a/crates/owly-airdrop/src/driver/sender.rs
++++ b/crates/owly-airdrop/src/driver/sender.rs
+@@ -34,6 +34,56 @@
+ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+ 
++/// What a `/Discover` came to, for the log: which of the ways it can fail
++/// it was, since each points at a different part of the path. The receiver's
++/// name is its own, so it's escaped (SEC-4).
++fn describe_probe(result: &io::Result<Option<Receiver>>) -> String {
++    match result {
++        Ok(Some(receiver)) => format!(
++            "listed as {:?}",
++            receiver.computer_name.chars().take(64).collect::<String>()
++        ),
++        Ok(None) => "answered, but doesn't list us (DISC-1)".into(),
++        Err(e) => {
++            let hint = match e.kind() {
++                io::ErrorKind::ConnectionRefused => {
++                    "nothing is listening: an Apple receiver refuses until its BLE wake"
++                }
++                io::ErrorKind::TimedOut => {
++                    "no answer in time: the SYN or its reply was lost on the air, or the peer stalled"
++                }
++                io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof => {
++                    "the peer closed the connection: it may not accept our TLS, or left the link"
++                }
++                _ => "see the error",
++            };
++            format!("failed: {e} ({hint})")
++        }
++    }
++}
++
++/// Runs `attempt` (numbered from 1) until it succeeds or `window` has passed
++/// since the first, waiting `pause` between tries. The last error if none
++/// does. At least one attempt is made.
++async fn retry_for<T, F, Fut>(window: Duration, pause: Duration, mut attempt: F) -> io::Result<T>
++where
++    F: FnMut(u32) -> Fut,
++    Fut: std::future::Future<Output = io::Result<T>>,
++{
++    let started = Instant::now();
++    let mut n = 1;
++    loop {
++        match attempt(n).await {
++            Ok(value) => return Ok(value),
++            Err(e) if started.elapsed() + pause >= window => return Err(e),
++            Err(_) => {
++                n += 1;
++                tokio::time::sleep(pause).await;
++            }
++        }
++    }
++}
++
+ /// What to send.
+ #[derive(Debug, Clone)]
+ pub enum Payload {
+@@ -93,6 +143,18 @@
+     /// `/Discover` on a connection of its own (DISCOVERING in §8.1).
+     /// `None` if the receiver doesn't want to be listed (DISC-1).
+     pub async fn discover(&self, addr: SocketAddrV6) -> io::Result<Option<Receiver>> {
++        let started = Instant::now();
++        let result = self.discover_once(addr).await;
++        tracing::debug!(
++            %addr,
++            elapsed_ms = started.elapsed().as_millis() as u64,
++            "/Discover: {}",
++            describe_probe(&result)
++        );
++        result
++    }
++
++    async fn discover_once(&self, addr: SocketAddrV6) -> io::Result<Option<Receiver>> {
+         let mut tls = self.connect(addr).await?;
+         let response = timeout(DISCOVER_TIMEOUT, async {
+             tls.write_all(&sender::discover_request()).await?;
+@@ -105,6 +167,28 @@
+         Ok(sender::parse_discover_response(&response))
+     }
+ 
++    /// `/Discover` again and again for up to `window`, `pause` apart, until
++    /// the receiver answers. For a receiver found without its mDNS (DISC-5):
++    /// an iPhone or iPad refuses connections until the BLE advertisement has
++    /// woken it, which can take many seconds, so the first refusal or
++    /// timeout says nothing. A definite answer, listed or not, ends it at
++    /// once; the error is the last attempt's.
++    pub async fn discover_retrying(
++        &self,
++        addr: SocketAddrV6,
++        window: Duration,
++        pause: Duration,
++    ) -> io::Result<Option<Receiver>> {
++        retry_for(window, pause, |attempt| async move {
++            let result = self.discover(addr).await;
++            if let Err(e) = &result {
++                tracing::debug!(%addr, attempt, "/Discover failed, retrying: {e}");
++            }
++            result
++        })
++        .await
++    }
++
+     /// Asks the receiver at `addr` to take `payload`, and uploads it if it
+     /// does. `receiver_flags` is its TXT `flags`, or `0` if they aren't
+     /// known, and decides between DVZip and gzip (UP-1b).
+@@ -498,4 +582,81 @@
+         assert_eq!(compressor(0), Compressor::DvZip);
+         assert_eq!(compressor(0x001), Compressor::DvZip);
+     }
++
++    // spec: DISC-5
++    #[tokio::test(start_paused = true)]
++    async fn discover_retries_until_the_receiver_is_awake() {
++        let started = Instant::now();
++        let mut tries = Vec::new();
++        let result = retry_for(Duration::from_secs(15), Duration::from_secs(2), |n| {
++            tries.push(n);
++            async move {
++                // Refused for the first four attempts, as an iPhone is until
++                // the BLE advertisement has woken it.
++                if n < 5 {
++                    Err(io::Error::from(io::ErrorKind::ConnectionRefused))
++                } else {
++                    Ok(n)
++                }
++            }
++        })
++        .await;
++        assert_eq!(result.unwrap(), 5);
++        assert_eq!(tries, [1, 2, 3, 4, 5]);
++        assert_eq!(started.elapsed(), Duration::from_secs(8));
++    }
++
++    // spec: DISC-5
++    #[tokio::test(start_paused = true)]
++    async fn discover_gives_up_with_the_last_error_when_the_window_ends() {
++        let started = Instant::now();
++        let mut count = 0;
++        let result: io::Result<()> =
++            retry_for(Duration::from_secs(15), Duration::from_secs(2), |n| {
++                count = n;
++                async move {
++                    Err(io::Error::new(
++                        io::ErrorKind::ConnectionRefused,
++                        format!("refusal {n}"),
++                    ))
++                }
++            })
++            .await;
++        let e = result.unwrap_err();
++        assert_eq!(e.kind(), io::ErrorKind::ConnectionRefused);
++        assert_eq!(e.to_string(), format!("refusal {count}"));
++        // No attempt starts past the window, and none is cut short.
++        assert!(started.elapsed() <= Duration::from_secs(15));
++        assert!(count >= 7, "{count}");
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn discover_tries_once_when_the_window_is_empty() {
++        let mut count = 0;
++        let result: io::Result<()> = retry_for(Duration::ZERO, Duration::from_secs(2), |n| {
++            count = n;
++            async { Err(io::Error::from(io::ErrorKind::TimedOut)) }
++        })
++        .await;
++        assert!(result.is_err());
++        assert_eq!(count, 1);
++    }
++
++    #[test]
++    fn probe_log_says_which_way_it_failed() {
++        let failed = |kind| describe_probe(&Err(io::Error::from(kind)));
++        assert!(failed(io::ErrorKind::ConnectionRefused).contains("BLE wake"));
++        assert!(failed(io::ErrorKind::TimedOut).contains("lost on the air"));
++        assert!(failed(io::ErrorKind::ConnectionReset).contains("TLS"));
++        assert!(describe_probe(&Ok(None)).contains("DISC-1"));
++        let receiver = Receiver {
++            computer_name: "Jane\n\u{1b}[0m".repeat(40),
++            model_name: None,
++            record: None,
++        };
++        let line = describe_probe(&Ok(Some(receiver)));
++        assert!(line.starts_with("listed as \""));
++        assert!(!line.contains('\n') && !line.contains('\u{1b}'));
++        assert!(line.len() < 400);
++    }
+ }
+--- a/crates/owly-airdrop/src/proto/mdns.rs
++++ b/crates/owly-airdrop/src/proto/mdns.rs
+@@ -570,6 +570,24 @@
+     }
+ }
+ 
++impl Service {
++    /// Whether any question in `query` is about this service: its type,
++    /// its instance or its host. A query can be about it and still get no
++    /// reply, when the asker's known answers suppress it (RFC 6762 §7.1), so
++    /// this tells a diagnostic that apart from a query for something else.
++    pub fn asks_about(&self, query: &Message) -> bool {
++        if query.response {
++            return false;
++        }
++        let instance = Name::instance(&self.instance);
++        let host = Name::host(&self.host);
++        query
++            .questions
++            .iter()
++            .any(|q| q.name == Name::service() || q.name == instance || q.name == host)
++    }
++}
++
+ /// Repeated unsolicited announcements, for a radio that doesn't carry the
+ /// records in its Service Response TLV (MDNS-7). The radio layer picks it.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -609,6 +627,23 @@
+         self.next
+     }
+ 
++    /// Starts the schedule over: the next announcement is due now, and a
++    /// burst begins again. For a peer that has only just appeared, which
++    /// the pause since the last burst would otherwise keep waiting.
++    pub fn restart(&mut self, now: Instant) {
++        self.sent = 0;
++        self.next = Some(now);
++    }
++
++    /// Changes the burst of a running announcer and restarts it.
++    pub fn set_burst(&mut self, burst: Option<Burst>, now: Instant) {
++        self.burst = burst.map(|b| Burst {
++            count: b.count.max(1),
++            ..b
++        });
++        self.restart(now);
++    }
++
+     /// Whether to send the announcement now.
+     pub fn on_timer(&mut self, now: Instant) -> bool {
+         match self.next {
+@@ -626,6 +661,86 @@
+     }
+ }
+ 
++/// The most distinct query sources a [`ResponderStats`] remembers.
++const MAX_SOURCES: usize = 32;
++
++/// What a responder has sent and heard, for the diagnostic log. A receiver
++/// nobody lists is either not heard (nothing here moves) or heard and not
++/// answered (`unanswered` moves), and the first tells which peers' mDNS
++/// reaches this node at all.
++#[derive(Debug, Clone, Default, PartialEq, Eq)]
++pub struct ResponderStats {
++    /// Unsolicited announcements the socket took.
++    pub announced: u64,
++    /// Announcements the socket refused.
++    pub announce_errors: u64,
++    /// Queries heard on the link, whatever they asked, from other nodes.
++    pub queries: u64,
++    /// Of those, the ones about this service.
++    pub about_us: u64,
++    /// Replies sent.
++    pub answered: u64,
++    /// Queries about this service that got no reply (known-answer
++    /// suppression, RFC 6762 §7.1).
++    pub unanswered: u64,
++    sources: Vec<Ipv6Addr>,
++}
++
++impl ResponderStats {
++    /// Counts a query from `from`. True when `from` hadn't been heard
++    /// before, so the caller can log the first one in full.
++    pub fn heard_query(&mut self, from: Ipv6Addr, about_us: bool, answered: bool) -> bool {
++        self.queries += 1;
++        if about_us {
++            self.about_us += 1;
++            if answered {
++                self.answered += 1;
++            } else {
++                self.unanswered += 1;
++            }
++        }
++        if self.sources.contains(&from) {
++            return false;
++        }
++        if self.sources.len() >= MAX_SOURCES {
++            self.sources.remove(0);
++        }
++        self.sources.push(from);
++        true
++    }
++
++    /// Counts an announcement attempt. True when a failure is worth a log
++    /// line: the first few, then every hundredth.
++    pub fn announce_result(&mut self, ok: bool) -> bool {
++        if ok {
++            self.announced += 1;
++            return false;
++        }
++        self.announce_errors += 1;
++        self.announce_errors <= 3 || self.announce_errors.is_multiple_of(100)
++    }
++
++    /// How many distinct nodes have queried, up to the memory limit.
++    pub fn sources(&self) -> usize {
++        self.sources.len()
++    }
++
++    /// One log line.
++    pub fn summary(&self) -> String {
++        format!(
++            "announced {} (refused {}), queries heard {} from {} node(s), about us {} \
++             (answered {}, suppressed {})",
++            self.announced,
++            self.announce_errors,
++            self.queries,
++            self.sources.len(),
++            self.about_us,
++            self.answered,
++            self.unanswered
++        )
++    }
++}
++
+ /// A responder's answer.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct Reply {
+@@ -1121,4 +1236,114 @@
+         b.on_timer(start + MAX_TTL + Duration::from_secs(1));
+         assert_eq!(b.poll_event(), Some(BrowseEvent::Lost(s.instance)));
+     }
++
++    // spec: MDNS-7
++    #[test]
++    fn restart_begins_a_burst_at_once() {
++        let ms = Duration::from_millis;
++        let start = Instant::now();
++        let mut a = Announcer::new(Some(SHARED), start);
++        // Run to the pause after the first burst.
++        for _ in 0..3 {
++            let at = a.next_timer().unwrap();
++            assert!(a.on_timer(at));
++        }
++        let paused = a.next_timer().unwrap();
++        assert_eq!(paused - start, ms(3100));
++        // A peer appears one second into the pause: announce now, in a
++        // whole burst again.
++        let now = start + ms(1100);
++        a.restart(now);
++        assert_eq!(a.next_timer(), Some(now));
++        let mut at = Vec::new();
++        for _ in 0..3 {
++            let t = a.next_timer().unwrap();
++            assert!(a.on_timer(t));
++            at.push(t - now);
++        }
++        assert_eq!(at, [0, 50, 100].map(ms));
++        assert_eq!(a.next_timer().unwrap() - now, ms(3100));
++    }
++
++    #[test]
++    fn set_burst_changes_the_rate_without_a_withdrawal() {
++        let start = Instant::now();
++        let mut a = Announcer::new(Some(FIXED), start);
++        let slow = Burst {
++            count: 4,
++            interval: Duration::from_millis(500),
++            pause: Duration::from_secs(10),
++        };
++        let at = a.next_timer().unwrap();
++        a.on_timer(at);
++        a.set_burst(Some(slow), at);
++        let mut sent = 0;
++        let mut t = a.next_timer().unwrap();
++        while t - at < Duration::from_secs(5) {
++            assert!(a.on_timer(t));
++            sent += 1;
++            t = a.next_timer().unwrap();
++        }
++        // Four copies, then the 10 s pause: nothing within five seconds.
++        assert_eq!(sent, 4);
++        a.set_burst(None, t);
++        assert_eq!(a.next_timer(), Some(t));
++    }
++
++    #[test]
++    fn asks_about_tells_ours_from_other_services() {
++        let s = service();
++        let query = |name: Name| Message {
++            questions: vec![Question {
++                name,
++                qtype: rtype::PTR,
++                unicast: false,
++            }],
++            ..Message::default()
++        };
++        assert!(s.asks_about(&query(Name::service())));
++        assert!(s.asks_about(&query(Name::instance(&s.instance))));
++        assert!(s.asks_about(&query(Name::host(&s.host))));
++        assert!(!s.asks_about(&query(Name::new(&["_companion-link", "_tcp", "local"]))));
++        // Known-answer suppression: about us, but no reply.
++        let mut known = query(Name::service());
++        known.answers.push(s.records()[0].clone());
++        assert!(s.asks_about(&known));
++        assert!(s.answer(&known, false).is_none());
++        // A response isn't a question.
++        let mut response = query(Name::service());
++        response.response = true;
++        assert!(!s.asks_about(&response));
++    }
++
++    #[test]
++    fn responder_stats_remember_each_asker_once() {
++        let mut st = ResponderStats::default();
++        let ipad: Ipv6Addr = "fe80::e810:1ff:fecd:4cf1".parse().unwrap();
++        let mac: Ipv6Addr = "fe80::582d:b0ff:fe01:fb14".parse().unwrap();
++        assert!(st.heard_query(ipad, false, false));
++        assert!(!st.heard_query(ipad, true, true));
++        assert!(st.heard_query(mac, true, false));
++        assert_eq!(
++            (st.queries, st.about_us, st.answered, st.unanswered),
++            (3, 2, 1, 1)
++        );
++        assert_eq!(st.sources(), 2);
++        assert!(st.summary().contains("queries heard 3 from 2 node(s)"));
++        // The list is bounded.
++        for n in 0..100u16 {
++            st.heard_query(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 1, n), false, false);
++        }
++        assert_eq!(st.sources(), MAX_SOURCES);
++    }
++
++    #[test]
++    fn announce_failures_are_logged_sparingly() {
++        let mut st = ResponderStats::default();
++        assert!(!st.announce_result(true));
++        let logged = (0..250).filter(|_| st.announce_result(false)).count();
++        // The first three, then the 100th and 200th.
++        assert_eq!(logged, 5);
++        assert_eq!((st.announced, st.announce_errors), (1, 250));
++    }
+ }

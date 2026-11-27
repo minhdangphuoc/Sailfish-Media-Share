@@ -1,0 +1,158 @@
+Apply after0021. Host checked; new-pair A3 completed60s with recovery.
+Busy-retry branch not exercised on hardware in that run; connected36 intermittent.
+Retry only initial standalone EBUSY on the same channel, with a shared five-second
+added-wait budget across44/149/6. Other failures retain existing fallback behavior.
+Kernel admission guards, Fixed sessions and grant readiness bound unchanged.
+
+--- a/crates/owly-radio/src/mediatek.rs
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -23,7 +23,7 @@
+ use std::collections::VecDeque;
+ use std::io;
+ use std::os::fd::{AsRawFd, OwnedFd};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use owly_awdl::driver::{Air, Received};
+ use owly_awdl::frame::Frame;
+@@ -84,7 +84,7 @@
+ }
+ 
+ impl MediatekAir {
+-    fn open(iface: &str, rated: bool, standalone: Option<(u8, crate::radio::MacAddr)>) -> io::Result<MediatekAir> {
++    fn open(iface: &str, rated: bool, standalone: Option<(u8, crate::radio::MacAddr, Instant)>) -> io::Result<MediatekAir> {
+         let ifindex = if_index(iface)?;
+         let mut genl = Genl::open("nl80211")?;
+         if standalone.is_some() && standalone_request(&mut genl, ifindex, 2, 0)?.active() {
+@@ -101,8 +101,13 @@
+             rated,
+             standalone: false,
+         };
+-        if let Some((channel, mac)) = standalone {
+-            standalone_request(&mut air.genl, ifindex, 1, channel)?;
++        if let Some((channel, mac, deadline)) = standalone {
++            retry_busy_start(
++                deadline,
++                || standalone_request(&mut air.genl, ifindex, 1, channel),
++                Instant::now,
++                std::thread::sleep,
++            )?;
+             air.standalone = true;
+             for _ in 0..30 {
+                 let state = standalone_request(&mut air.genl, ifindex, 2, 0)?;
+@@ -120,6 +125,27 @@
+             return Err(io::Error::new(io::ErrorKind::TimedOut, "No standalone grant within 3 seconds."));
+         }
+         Ok(air)
++    }
++}
++
++// Initial admission requires idle AIS; a scan can refuse every channel at once.
++fn retry_busy_start<T>(
++    deadline: Instant,
++    mut request: impl FnMut() -> io::Result<T>,
++    mut now: impl FnMut() -> Instant,
++    mut pause: impl FnMut(Duration),
++) -> io::Result<T> {
++    loop {
++        match request() {
++            Err(e) if e.raw_os_error() == Some(nix::libc::EBUSY) => {
++                let left = deadline.saturating_duration_since(now());
++                if left.is_zero() {
++                    return Err(e);
++                }
++                pause(left.min(Duration::from_millis(100)));
++            }
++            result => return result,
++        }
+     }
+ }
+ 
+@@ -673,13 +699,14 @@
+     awdl.max_frame = 2048;
+     let candidates = if standalone { standalone_channels(cfg)? } else { vec![channel] };
+     let mut last_error = None;
++    let start_deadline = Instant::now() + Duration::from_secs(5);
+     for channel in candidates {
+         let mut candidate = awdl.clone();
+         candidate.radio.channel = channel;
+         let rtnl = Rtnl::open().map_err(|e| Error::no_radio(e.to_string()))?;
+         let iface = station.to_string();
+         match Native::start_with(
+-            move || MediatekAir::open(&iface, rated, standalone.then_some((channel.0, mac))),
++            move || MediatekAir::open(&iface, rated, standalone.then_some((channel.0, mac, start_deadline))),
+             AWDL_IFACE, candidate, peers.clone(), rtnl,
+         ) {
+             Ok(node) => return Ok((node, mac, channel, presence)),
+@@ -811,6 +838,54 @@
+ 
+     fn mock_ics_fd() -> OwnedFd {
+         std::fs::File::open("/dev/null").unwrap().into()
++    }
++
++    #[test]
++    fn initial_scan_busy_retries_same_request_until_success() {
++        let start = Instant::now();
++        let elapsed = std::cell::Cell::new(Duration::ZERO);
++        let mut calls = 0;
++        let result = retry_busy_start(start + Duration::from_secs(5), || {
++            calls += 1;
++            if calls <= 3 { Err(io::Error::from_raw_os_error(nix::libc::EBUSY)) }
++            else { Ok(44) }
++        }, || start + elapsed.get(), |wait| elapsed.set(elapsed.get() + wait));
++        assert_eq!(result.unwrap(), 44);
++        assert_eq!(calls, 4);
++        assert_eq!(elapsed.get(), Duration::from_millis(300));
++    }
++
++    #[test]
++    fn initial_busy_deadline_is_shared_and_wait_is_bounded() {
++        let start = Instant::now();
++        let deadline = start + Duration::from_millis(250);
++        let elapsed = std::cell::Cell::new(Duration::ZERO);
++        let mut calls = 0;
++        let result = retry_busy_start::<()>(deadline, || {
++            calls += 1;
++            Err(io::Error::from_raw_os_error(nix::libc::EBUSY))
++        }, || start + elapsed.get(), |wait| elapsed.set(elapsed.get() + wait));
++        assert_eq!(result.unwrap_err().raw_os_error(), Some(nix::libc::EBUSY));
++        assert_eq!(calls, 4);
++        assert_eq!(elapsed.get(), Duration::from_millis(250));
++        let mut next_calls = 0;
++        let result = retry_busy_start::<()>(deadline, || {
++            next_calls += 1;
++            Err(io::Error::from_raw_os_error(nix::libc::EBUSY))
++        }, || start + elapsed.get(), |_| panic!("budget must not restart on next channel"));
++        assert_eq!(result.unwrap_err().raw_os_error(), Some(nix::libc::EBUSY));
++        assert_eq!(next_calls, 1);
++    }
++
++    #[test]
++    fn initial_start_other_errors_are_not_retried() {
++        for errno in [nix::libc::EOPNOTSUPP, nix::libc::ENETDOWN, nix::libc::EIO] {
++            let result = retry_busy_start::<()>(Instant::now() + Duration::from_secs(5),
++                || Err(io::Error::from_raw_os_error(errno)),
++                || panic!("non-busy error needs no clock"),
++                |_| panic!("non-busy error must not wait"));
++            assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
++        }
+     }
+ 
+     #[test]
+--- a/docs/implementation.md
++++ b/docs/implementation.md
+@@ -73,3 +73,14 @@
+ The owned receiver is exclusive to this backend; do not run another ICS reader
+ concurrently. Process termination that skips destructors still needs explicit
+ recovery; this change does not establish that closing a descriptor resets firmware.
++
++## MediaTek initial admission retry
++
++Standalone startup shares one five-second busy-retry deadline across the configured
++channel order. EBUSY admission replies are retried on the current channel at up to
++100ms intervals; other errors fall through immediately as before. Initial admission
++still requires an idle, disconnected station. No scan cancellation, forced tuning
++or association changes are performed. Grant readiness keeps its existing separate
++three-second bound. The deadline limits added waiting, not kernel I/O duration.
++Persistent busy still fails cleanly; a foreign active standalone session is refused
++before enabling capture. Connected Fixed startup does not use this retry.

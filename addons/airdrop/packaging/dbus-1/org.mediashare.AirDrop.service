@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.mediashare.AirDrop
+Exec=/usr/bin/mediashare-airdropd
+User=root
+SystemdService=mediashare-airdropd.service

@@ -1,0 +1,252 @@
+--- a/include/nic/nic_rx.h
++++ b/include/nic/nic_rx.h
+@@ -1890,6 +1890,10 @@
+ 
+ #if CFG_SUPPORT_ICS
+ void nicRxAwdlSetFormat(uint8_t ucFormat);
++void nicRxAwdlDiagBegin(struct ADAPTER *ad, const uint8_t *own,
++	const uint8_t *bssid);
++void nicRxAwdlDiagEnd(struct ADAPTER *ad);
++void nicRxAwdlDiagDrop(struct ADAPTER *ad, struct SW_RFB *rfb);
+ void nicRxAwdlEvent(struct ADAPTER *ad, uint8_t ucEvent, uint8_t ucChannel,
+ 	uint8_t ucBand, uint16_t u2DwellMs);
+ #endif
+--- a/nic/nic_rx.c
++++ b/nic/nic_rx.c
+@@ -2178,6 +2178,185 @@
+ 		sizeof(rec.hdr) + sizeof(rec.body));
+ }
+ 
++/* Observation only: never changes RFB flags, destination, or queue ownership. */
++#define AWDL_DIAG_SAMPLES 32
++static DEFINE_SPINLOCK(awdl_diag_lock);
++struct AWDL_RX_DIAG_STATE {
++	struct ADAPTER *owner;
++	uint32_t epoch, total, attempted, written, failed, capped, unclassified;
++	uint32_t type[64], flags[7];
++	uint8_t own[6], bssid[6];
++};
++static struct AWDL_RX_DIAG_STATE awdl_diag;
++
++static bool awdl_diag_span(struct SW_RFB *rfb, const void *ptr,
++	uint32_t length, uint32_t maximum)
++{
++	unsigned long base = (unsigned long)rfb->pucRecvBuff;
++	unsigned long pos = (unsigned long)ptr;
++	uint32_t count = rfb->u2RxByteCount;
++
++	return base && pos >= base && count <= maximum &&
++		pos - base <= count && length <= count - (pos - base);
++}
++
++/* awdl_diag_lock -> ICS writer lock; no reverse path. */
++static void awdl_diag_summary(struct ADAPTER *ad, uint8_t end)
++{
++	struct { struct ICS_BIN_LOG_HDR hdr; uint8_t body[336]; } rec;
++	uint32_t i;
++
++	kalMemZero(&rec, sizeof(rec));
++	nicRxAwdlHeader(ad, &rec.hdr, 0xa007, sizeof(rec.body));
++	rec.body[0] = 1;
++	rec.body[1] = end;
++	WLAN_SET_FIELD_32(rec.body + 4, awdl_diag.epoch);
++	WLAN_SET_FIELD_64(rec.body + 8, ktime_get_boottime_ns());
++	WLAN_SET_FIELD_32(rec.body + 16, awdl_diag.total);
++	WLAN_SET_FIELD_32(rec.body + 20, awdl_diag.attempted);
++	WLAN_SET_FIELD_32(rec.body + 24, awdl_diag.written);
++	WLAN_SET_FIELD_32(rec.body + 28, awdl_diag.failed);
++	WLAN_SET_FIELD_32(rec.body + 32, awdl_diag.capped);
++	WLAN_SET_FIELD_32(rec.body + 36, awdl_diag.unclassified);
++	for (i = 0; i < 64; i++)
++		WLAN_SET_FIELD_32(rec.body + 40 + 4 * i, awdl_diag.type[i]);
++	for (i = 0; i < 7; i++)
++		WLAN_SET_FIELD_32(rec.body + 296 + 4 * i, awdl_diag.flags[i]);
++	/* Missing begin/end is a failed evidence gate, never a zero-event summary. */
++	kalIcsWrite(ad->prGlueInfo, (char *)&rec, sizeof(rec.hdr) + sizeof(rec.body));
++}
++
++void nicRxAwdlDiagBegin(struct ADAPTER *ad, const uint8_t *own,
++	const uint8_t *bssid)
++{
++	unsigned long flags;
++	uint32_t epoch;
++
++	spin_lock_irqsave(&awdl_diag_lock, flags);
++	if (!awdl_diag.owner) {
++		epoch = awdl_diag.epoch + 1;
++		kalMemZero(&awdl_diag.total, sizeof(awdl_diag) -
++			offsetof(struct AWDL_RX_DIAG_STATE, total));
++		WRITE_ONCE(awdl_diag.epoch, epoch ? epoch : 1);
++		kalMemCopy(awdl_diag.own, own, 6);
++		kalMemCopy(awdl_diag.bssid, bssid, 6);
++		awdl_diag_summary(ad, 0);
++		WRITE_ONCE(awdl_diag.owner, ad);
++	}
++	spin_unlock_irqrestore(&awdl_diag_lock, flags);
++}
++
++void nicRxAwdlDiagEnd(struct ADAPTER *ad)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&awdl_diag_lock, flags);
++	if (awdl_diag.owner == ad) {
++		WRITE_ONCE(awdl_diag.owner, NULL);
++		awdl_diag_summary(ad, 1);
++	}
++	spin_unlock_irqrestore(&awdl_diag_lock, flags);
++}
++
++void nicRxAwdlDiagDrop(struct ADAPTER *ad, struct SW_RFB *rfb)
++{
++	struct { struct ICS_BIN_LOG_HDR hdr; uint8_t body[64]; } rec;
++	const uint8_t *frame = rfb->pvHeader;
++	uint32_t dw2 = 0, maximum = RX_GET_PACKET_MAX_SIZE(ad);
++	uint16_t fc = 0, seq = 0;
++	uint8_t valid = 0, relation = 0, bucket = 255, tid = 255;
++	uint32_t offset, epoch = READ_ONCE(awdl_diag.epoch);
++	unsigned long flags;
++
++	if (READ_ONCE(awdl_diag.owner) != ad)
++		return;
++	/* No dereference unless the advertised RFB extent and read both fit. */
++	if (awdl_diag_span(rfb, rfb->prRxStatus, 12, maximum)) {
++		WLAN_GET_FIELD_32((uint8_t *)rfb->prRxStatus + 8, &dw2);
++		valid |= 2;
++	}
++	if (!rfb->fgHdrTran && rfb->u2PacketLen >= 2 &&
++	    awdl_diag_span(rfb, frame, rfb->u2PacketLen, maximum)) {
++		fc = frame[0] | frame[1] << 8;
++		if (!(fc & 3)) {
++			valid |= 1;
++			bucket = (fc >> 2) & 63;
++			if (rfb->u2PacketLen >= 10) {
++				valid |= 16;
++			}
++			if (rfb->u2PacketLen >= 16 && ((fc & 12) != 4 ||
++			    (((fc >> 4) & 15) >= 8 &&
++			    ((fc >> 4) & 15) != 12 && ((fc >> 4) & 15) != 13)))
++				valid |= 32;
++			if (((fc & 12) == 0 || (fc & 12) == 8) &&
++			    rfb->u2PacketLen >= 24) {
++				valid |= 4 | 64;
++				seq = (frame[22] | frame[23] << 8) >> 4;
++			}
++			offset = (fc & 0x300) == 0x300 ? 30 : 24;
++			if ((fc & 0x8c) == 0x88 && rfb->u2PacketLen >= offset + 2) {
++				valid |= 8;
++				tid = frame[offset] & 15;
++			}
++		}
++	}
++	spin_lock_irqsave(&awdl_diag_lock, flags);
++	if (awdl_diag.owner != ad || awdl_diag.epoch != epoch)
++		goto out;
++	if ((valid & 16) && !kalMemCmp(frame + 4, awdl_diag.own, 6))
++		relation |= 1;
++	if ((valid & 32) && !kalMemCmp(frame + 10, awdl_diag.own, 6))
++		relation |= 2;
++	if ((valid & 64) && !kalMemCmp(frame + 16, awdl_diag.bssid, 6))
++		relation |= 4;
++	awdl_diag.total++;
++	if (bucket != 255)
++		awdl_diag.type[bucket]++;
++	if ((valid & 3) != 3)
++		awdl_diag.unclassified++;
++	awdl_diag.flags[rfb->fgHdrTran ? 1 : 0]++;
++	if ((valid & 2) && (dw2 & BIT(29))) awdl_diag.flags[2]++;
++	if ((valid & 2) && (dw2 & BIT(30))) awdl_diag.flags[3]++;
++	if (relation & 1) awdl_diag.flags[4]++;
++	if (relation & 2) awdl_diag.flags[5]++;
++	if (relation & 4) awdl_diag.flags[6]++;
++	if (awdl_diag.attempted >= AWDL_DIAG_SAMPLES) {
++		awdl_diag.capped++;
++		goto out;
++	}
++	awdl_diag.attempted++;
++	kalMemZero(&rec, sizeof(rec));
++	nicRxAwdlHeader(ad, &rec.hdr, 0xa006, sizeof(rec.body));
++	rec.body[0] = 1;
++	rec.body[2] = valid;
++	rec.body[3] = bucket;
++	WLAN_SET_FIELD_32(rec.body + 4, awdl_diag.epoch);
++	WLAN_SET_FIELD_64(rec.body + 8, ktime_get_boottime_ns());
++	WLAN_SET_FIELD_32(rec.body + 16, awdl_diag.total);
++	WLAN_SET_FIELD_32(rec.body + 20, dw2);
++	WLAN_SET_FIELD_16(rec.body + 24, fc);
++	WLAN_SET_FIELD_16(rec.body + 26, seq);
++	WLAN_SET_FIELD_16(rec.body + 28, rfb->u2PacketLen);
++	WLAN_SET_FIELD_16(rec.body + 30, rfb->u2RxByteCount);
++	rec.body[32] = rfb->ucWlanIdx;
++	rec.body[33] = rfb->ucStaRecIdx;
++	rec.body[34] = rfb->ucGroupVLD;
++	rec.body[35] = tid;
++	rec.body[36] = rfb->fgHdrTran;
++	rec.body[37] = rfb->fgDataFrame;
++	rec.body[38] = rfb->fgReorderBuffer;
++	rec.body[39] = relation;
++	rec.body[40] = rfb->ucChnlNum;
++	rec.body[41] = rfb->eRfBand;
++	if (kalIcsWrite(ad->prGlueInfo, (char *)&rec,
++	    sizeof(rec.hdr) + sizeof(rec.body)) == sizeof(rec.hdr) + sizeof(rec.body))
++		awdl_diag.written++;
++	else
++		awdl_diag.failed++;
++out:
++	spin_unlock_irqrestore(&awdl_diag_lock, flags);
++}
++
+ static void nicRxExportAwdl(struct ADAPTER *ad, struct SW_RFB *rfb,
+ 	u_int8_t data)
+ {
+--- a/nic/que_mgt.c
++++ b/nic/que_mgt.c
+@@ -4192,6 +4192,9 @@
+ 					RX_BAR_DROP_COUNT);
+ 				break;
+ 			default:
++#if CFG_SUPPORT_ICS
++				nicRxAwdlDiagDrop(prAdapter, prCurrSwRfb);
++#endif
+ 				DBGLOG(RX, WARN,
+ 					"Mark NULL the Packet for non-interesting type\n");
+ 				RX_INC_CNT(&prAdapter->rRxCtrl,
+--- a/os/linux/gl_vendor.c
++++ b/os/linux/gl_vendor.c
+@@ -1290,6 +1290,7 @@
+ 	struct CMD_MONITOR_SET_INFO mon;
+ 	uint8_t bss;
+ 	uint8_t bssid[6];
++	uint8_t own[6];
+ };
+ static void awdl_rf_watchdog(struct work_struct *work);
+ static DECLARE_DELAYED_WORK(awdl_rf_wd, awdl_rf_watchdog);
+@@ -1905,6 +1906,7 @@
+ 	req->mon.ucBandIdx = hw;
+ 	req->mon.fgDropFcsErrorFrame = 1;
+ 	kalMemCopy(req->bssid, bss->aucBSSID, sizeof(req->bssid));
++	kalMemCopy(req->own, bss->aucOwnMacAddr, sizeof(req->own));
+ 	return WLAN_STATUS_SUCCESS;
+ }
+ 
+@@ -1925,6 +1927,10 @@
+ 
+ static void awdl_rf_clear(void)
+ {
++#if CFG_SUPPORT_ICS
++	if (awdl_rf.glue)
++		nicRxAwdlDiagEnd(awdl_rf.glue->prAdapter);
++#endif
+ 	awdl_rf.active = false;
+ 	awdl_rf.failed = false;
+ 	awdl_rf.lease = 0;
+@@ -1979,6 +1985,9 @@
+ 	} else {
+ 		awdl_rf.glue = glue;
+ 		awdl_rf.saved = snapshot;
++#if CFG_SUPPORT_ICS
++		nicRxAwdlDiagBegin(glue->prAdapter, snapshot.own, snapshot.bssid);
++#endif
+ 		awdl_rf.active = true;
+ 		awdl_rf.failed = false;
+ 		/* A failed transport can still have queued enable: own its cleanup. */

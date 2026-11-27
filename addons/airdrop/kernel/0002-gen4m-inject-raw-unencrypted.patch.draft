@@ -1,0 +1,279 @@
+DRAFT - compiled 2026-11-11; not device-tested. Apply on top of
+0001-gen4m-add-INJECT_FRAME-vendor-command.patch, from the gen4m directory:
+  git apply -p1 0002-gen4m-inject-raw-unencrypted.patch.draft
+
+What it changes
+- MTK_SUBCMD_INJECT_FRAME (90) no longer goes through kalHardStartXmit (data
+  path). That path ran qmDetermineStaRecIndex(), which on an infrastructure BSS
+  always picks the AP's STA record. So the frame got the AP's WLAN index and
+  pairwise key: Protected bit, CCMP, about 30 retries even to ff:ff:ff:ff:ff:ff.
+- Instead the frame is queued as an MMPDU (cnmMgtPktAlloc + TX_SET_MMPDU +
+  nicTxEnqueueMsdu, in the main thread through kalIoctl), as aisFuncTxMgmtFrame()
+  does for NL80211_CMD_FRAME:
+  * ucPacketType = TX_PACKET_TYPE_MGMT, so secIsProtectedFrame() is FALSE:
+    no MSDU_OPT_PROTECTED_FRAME, no PF bit in the TXD, no encryption.
+  * STA record from addr1 only: group -> STA_REC_INDEX_BMCAST (TXD BMC + NO_ACK,
+    sent once); unicast -> STA_REC_INDEX_NOT_FOUND (ucTxDefaultWlanIndex, no
+    key; ACK and hardware retries as normal).
+  * the 802.11 header is kept as given; QoS data gets a 26-byte header length.
+- New MTK_SUBCMD_INJECT_RAW (91): vendor data = [u8 flags][frame];
+  flags bit 0 = MSDU_OPT_NO_ACK (owly's per-frame no_ack).
+- The cfg80211 ENOTCONN check (net/wireless/mlme.c cfg80211_mlme_mgmt_tx:
+  non-public action on a STATION iface needs bssid == da == AP) is not involved:
+  this is a driver-internal call.
+
+Checked on the phone with the current driver: NL80211_CMD_FRAME (the same
+MMPDU path), public action frame, A3 00:25:00:ff:94:73:
+  addr1 ff:ff:ff:ff:ff:ff   -> fc=d000, sent once (no Protected, no retry)
+  addr1 02:79:bf:ac:89:ed   -> fc=d000, 1 + 29 retries (no ACK), not encrypted
+  same broadcast frame via INJECT_FRAME 90 (data path) -> fc=d050 (Protected), 30 sends
+NOT CHECKED: DATA-type frames (0x0008/0x0088) on this path. They go through TC4
+(MCU) with TXD type/subtype taken from the frame control. MMPDUs go at the lowest
+fixed rate (nicTxProcessMngPacket).
+
+--- a/os/linux/gl_init.c
++++ b/os/linux/gl_init.c
+@@ -2297,7 +2297,7 @@
+ 		.policy = VENDOR_CMD_RAW_DATA,
+ #endif
+ 	},
+-	/* AWDL: inject a raw 802.11 frame (incl. DATA type) via the data path */
++	/* AWDL: inject a raw 802.11 frame (incl. DATA type), unencrypted */
+ 	{
+ 		{
+ 			.vendor_id = OUI_MTK,
+@@ -2310,6 +2310,20 @@
+ #if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE
+ 		.policy = VENDOR_CMD_RAW_DATA,
+ #endif
++	},
++	/* AWDL: same, with a leading flags byte (bit 0: no ACK) */
++	{
++		{
++			.vendor_id = OUI_MTK,
++			.subcmd = MTK_SUBCMD_INJECT_RAW
++		},
++		.flags = WIPHY_VENDOR_CMD_NEED_WDEV |
++				WIPHY_VENDOR_CMD_NEED_NETDEV |
++				WIPHY_VENDOR_CMD_NEED_RUNNING,
++		.doit = mtk_cfg80211_vendor_inject_raw,
++#if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE
++		.policy = VENDOR_CMD_RAW_DATA,
++#endif
+ 	},
+ #if CFG_SUPPORT_WIFI_ADJUST_DTIM
+ 	{
+--- a/os/linux/gl_vendor.c
++++ b/os/linux/gl_vendor.c
+@@ -760,70 +760,152 @@
+ 	return 0;
+ }
+ 
++/* AWDL raw TX. Flags byte of MTK_SUBCMD_INJECT_RAW (bit 0: no ACK). */
++#define INJECT_RAW_F_NO_ACK	BIT(0)
++
++struct INJECT_RAW_REQ {
++	uint8_t ucBssIndex;
++	uint8_t ucFlags;
++	uint16_t u2Len;
++	const uint8_t *pucFrame;
++};
++
+ /*----------------------------------------------------------------------------*/
+ /*!
+- * \brief Inject a raw 802.11 frame supplied by user space on the current
+- *        operating channel, via the data TX path.
++ * \brief Queue a raw 802.11 frame as an MMPDU. Runs in the main thread
++ *        (called through kalIoctl).
+  *
+- * The vendor data (VENDOR_CMD_RAW_DATA) is the complete 802.11 frame, header
+- * included. It is copied verbatim into an skb flagged ENUM_PKT_802_11_MGMT, so
+- * the TX engine keeps the caller's frame_control (which may be DATA type, as
+- * AWDL needs) instead of rebuilding an 802.11 header, and sends it through
+- * kalHardStartXmit. Being an internal call, it bypasses the cfg80211 core's
+- * management-only check on NL80211_CMD_FRAME. Modeled on
+- * _mtk_cfg80211_mgmt_tx_via_data_path().
+- *
+- * Intended for the experimental AWDL add-on only. Requires an up interface.
++ * This is the path aisFuncTxMgmtFrame() uses for NL80211_CMD_FRAME, minus the
++ * cfg80211 "connected" checks: TX_PACKET_TYPE_MGMT makes secIsProtectedFrame()
++ * return FALSE (no Protected bit, no CCMP), and the STA record is chosen from
++ * addr1 alone, never the AP's: group addr1 -> STA_REC_INDEX_BMCAST (TXD BMC +
++ * no ACK, sent once), else STA_REC_INDEX_NOT_FOUND (default WLAN index, no
++ * key; normal ACK/retry unless INJECT_RAW_F_NO_ACK).
+  */
+ /*----------------------------------------------------------------------------*/
+-int mtk_cfg80211_vendor_inject_frame(struct wiphy *wiphy,
+-		struct wireless_dev *wdev, const void *data, int data_len)
++static uint32_t wlanoidInjectRawFrame(struct ADAPTER *prAdapter,
++		void *pvSetBuffer, uint32_t u4SetBufferLen,
++		uint32_t *pu4SetInfoLen)
++{
++	struct INJECT_RAW_REQ *prReq = (struct INJECT_RAW_REQ *)pvSetBuffer;
++	struct MSDU_INFO *prMsdu;
++	struct WLAN_MAC_HEADER *prHdr;
++	uint8_t ucStaRecIdx, ucHdrLen = WLAN_MAC_HEADER_LEN;
++	uint16_t u2Fc;
++
++	*pu4SetInfoLen = sizeof(*prReq);
++	if (u4SetBufferLen < sizeof(*prReq) || !prReq->pucFrame)
++		return WLAN_STATUS_INVALID_LENGTH;
++
++	prMsdu = cnmMgtPktAlloc(prAdapter,
++		prReq->u2Len + MAC_TX_RESERVED_FIELD);
++	if (!prMsdu)
++		return WLAN_STATUS_RESOURCES;
++
++	prHdr = (struct WLAN_MAC_HEADER *)
++		((uint8_t *)prMsdu->prPacket + MAC_TX_RESERVED_FIELD);
++	kalMemCopy(prHdr, prReq->pucFrame, prReq->u2Len);
++
++	/* QoS data carries 2 more header bytes (AWDL A-MSDU frames) */
++	u2Fc = prHdr->u2FrameCtrl;
++	if ((u2Fc & MASK_FC_TYPE) == MAC_FRAME_TYPE_DATA &&
++	    (u2Fc & MASK_FC_SUBTYPE_QOS_DATA))
++		ucHdrLen = WLAN_MAC_HEADER_QOS_LEN;
++
++	ucStaRecIdx = IS_BMCAST_MAC_ADDR(prHdr->aucAddr1) ?
++		STA_REC_INDEX_BMCAST : STA_REC_INDEX_NOT_FOUND;
++
++	TX_SET_MMPDU(prAdapter, prMsdu, prReq->ucBssIndex, ucStaRecIdx,
++		ucHdrLen, prReq->u2Len, NULL, MSDU_RATE_MODE_AUTO);
++
++	if (prReq->ucFlags & INJECT_RAW_F_NO_ACK)
++		nicTxConfigPktOption(prMsdu, MSDU_OPT_NO_ACK, TRUE);
++	/* go out even while the AIS link is in power save */
++	nicTxConfigPktControlFlag(prMsdu, MSDU_CONTROL_FLAG_FORCE_TX, TRUE);
++
++	nicTxEnqueueMsdu(prAdapter, prMsdu);
++	return WLAN_STATUS_SUCCESS;
++}
++
++static int inject_raw(struct wiphy *wiphy, struct wireless_dev *wdev,
++		const uint8_t *frame, int len, uint8_t flags)
+ {
+ 	struct GLUE_INFO *prGlueInfo = NULL;
+-	uint32_t rStatus = WLAN_STATUS_SUCCESS;
+-	struct sk_buff *prSkb = NULL;
+-	uint8_t *pucFrameBuf = NULL;
+-	uint8_t ucBssIndex = 0;
++	struct INJECT_RAW_REQ rReq;
++	uint32_t rStatus, u4BufLen = 0;
++	uint16_t u2Fc;
+ 
+ 	if (wiphy == NULL || wdev == NULL || wdev->netdev == NULL)
+ 		return -EINVAL;
+ 
+ 	/* Minimum = 24-byte 802.11 header; cap to a sane MPDU size. */
+-	if (data == NULL || data_len < 24 || data_len > 2048) {
+-		DBGLOG(REQ, ERROR, "inject: bad frame len %d\n", data_len);
++	if (frame == NULL || len < WLAN_MAC_HEADER_LEN || len > 2048) {
++		DBGLOG(REQ, ERROR, "inject: bad frame len %d\n", len);
+ 		return -EINVAL;
+ 	}
+ 
++	/* 4-address frames would need a 30/32-byte header: not supported */
++	u2Fc = frame[0] | (frame[1] << 8);
++	if ((u2Fc & (MASK_FC_TO_DS | MASK_FC_FROM_DS)) ==
++	    (MASK_FC_TO_DS | MASK_FC_FROM_DS))
++		return -EINVAL;
++
+ 	prGlueInfo = wlanGetGlueInfoByWiphy(wiphy);
+ 	if (!prGlueInfo || prGlueInfo->u4ReadyFlag == 0) {
+ 		DBGLOG(REQ, WARN, "inject: driver not ready\n");
+ 		return -EFAULT;
+ 	}
+ 
+-	ucBssIndex = wlanGetBssIdx(wdev->netdev);
+-	if (!IS_BSS_INDEX_VALID(ucBssIndex))
++	rReq.ucBssIndex = wlanGetBssIdx(wdev->netdev);
++	if (!IS_BSS_INDEX_VALID(rReq.ucBssIndex))
+ 		return -EINVAL;
++	rReq.ucFlags = flags;
++	rReq.u2Len = (uint16_t)len;
++	rReq.pucFrame = frame;	/* kalIoctl waits, so the buffer stays valid */
+ 
+-	prSkb = kalPacketAlloc(prGlueInfo, data_len, TRUE, &pucFrameBuf);
+-	if (!prSkb)
+-		return -ENOMEM;
+-
+-	kalMemCopy(pucFrameBuf, data, data_len);
+-	skb_put(prSkb, data_len);
+-	prSkb->dev = wdev->netdev;
+-	GLUE_SET_PKT_FLAG(prSkb, ENUM_PKT_802_11_MGMT);
+-
+-	/* kalHardStartXmit takes ownership of prSkb (frees on error too). */
+-	rStatus = kalHardStartXmit(prSkb, wdev->netdev, prGlueInfo, ucBssIndex);
++	rStatus = kalIoctl(prGlueInfo, wlanoidInjectRawFrame,
++		&rReq, sizeof(rReq), &u4BufLen);
+ 	if (rStatus != WLAN_STATUS_SUCCESS) {
+-		DBGLOG(REQ, ERROR, "inject: xmit failed 0x%08x\n", rStatus);
+-		return -EINVAL;
++		DBGLOG(REQ, ERROR, "inject: failed 0x%08x\n", rStatus);
++		return -EIO;
+ 	}
+ 
+-	DBGLOG(REQ, INFO, "inject: %d bytes on bss %u\n", data_len, ucBssIndex);
++	DBGLOG(REQ, TRACE, "inject: %d bytes on bss %u flags 0x%x\n",
++		len, rReq.ucBssIndex, flags);
+ 	return 0;
+ }
+ 
++/*----------------------------------------------------------------------------*/
++/*!
++ * \brief Inject a raw 802.11 frame supplied by user space on the current
++ *        operating channel, unencrypted (vendor data = the whole frame,
++ *        header included; mgmt or DATA type).
++ *
++ * Intended for the experimental AWDL add-on only. Requires an up interface.
++ */
++/*----------------------------------------------------------------------------*/
++int mtk_cfg80211_vendor_inject_frame(struct wiphy *wiphy,
++		struct wireless_dev *wdev, const void *data, int data_len)
++{
++	return inject_raw(wiphy, wdev, data, data_len, 0);
++}
++
++/*----------------------------------------------------------------------------*/
++/*!
++ * \brief As mtk_cfg80211_vendor_inject_frame, but the vendor data starts with
++ *        one flags byte (INJECT_RAW_F_*), followed by the frame.
++ */
++/*----------------------------------------------------------------------------*/
++int mtk_cfg80211_vendor_inject_raw(struct wiphy *wiphy,
++		struct wireless_dev *wdev, const void *data, int data_len)
++{
++	const uint8_t *p = data;
++
++	if (p == NULL || data_len < 1)
++		return -EINVAL;
++	return inject_raw(wiphy, wdev, p + 1, data_len - 1, p[0]);
++}
++
+ int mtk_cfg80211_vendor_set_scan_mac_oui(struct wiphy *wiphy,
+ 	struct wireless_dev *wdev, const void *data, int data_len)
+ {
+--- a/os/linux/include/gl_vendor.h
++++ b/os/linux/include/gl_vendor.h
+@@ -219,8 +219,10 @@
+ 	MTK_SUBCMD_SET_CHIP_DTIM_PERIOD = 85,
+ #endif
+ 	MTK_SUBCMD_SET_MLO_MODE = 86,
+-	/* AWDL: inject a raw 802.11 frame via the data TX path */
++	/* AWDL: inject a raw, unencrypted 802.11 frame (MMPDU path) */
+ 	MTK_SUBCMD_INJECT_FRAME = 90,
++	/* AWDL: as INJECT_FRAME, vendor data = [u8 flags][frame] */
++	MTK_SUBCMD_INJECT_RAW = 91,
+ 	MTK_SUBCMD_NAN_EXT = 92,
+ #if CFG_SUPPORT_NAN_R4_PAIRING
+ 	MTK_SUBCMD_NAN_PASN = 95,
+@@ -1875,6 +1877,9 @@
+ int mtk_cfg80211_vendor_inject_frame(struct wiphy *wiphy,
+ 		struct wireless_dev *wdev, const void *data, int data_len);
+ 
++int mtk_cfg80211_vendor_inject_raw(struct wiphy *wiphy,
++		struct wireless_dev *wdev, const void *data, int data_len);
++
+ #if CFG_SUPPORT_LLW_SCAN
+ int mtk_cfg80211_vendor_set_latency_mode(struct wiphy *wiphy,
+ 		struct wireless_dev *wdev, const void *data, int data_len);

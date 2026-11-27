@@ -1,0 +1,89 @@
+--- a/crates/owly-radio/src/mediatek.rs
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -2,7 +2,7 @@
+ //! which owly-awdl drives through two vendor primitives instead.
+ //!
+ //! Its [`Air`] sends a frame as an nl80211 vendor command (OUI 0x000CE7,
+-//! subcommand 90) that has the firmware transmit it on the station's
++//! subcommand 91) that has the firmware transmit it on the station's
+ //! channel, and receives what the firmware's ICS sniffer delivers on
+ //! `/dev/fw_log_ics`. AWDL uses Fixed presence on channel 149 with a fixed
+ //! announcement schedule. The station must already be on that channel;
+@@ -47,9 +47,9 @@
+ const ATTR_VENDOR_ID: u16 = 195;
+ const ATTR_VENDOR_SUBCMD: u16 = 196;
+ const ATTR_VENDOR_DATA: u16 = 197;
+-/// MediaTek's OUI, and its transmit-a-raw-frame subcommand.
++/// MediaTek OUI and raw injection command: flag byte followed by the MPDU.
+ const VENDOR_MTK: u32 = 0x0000_0CE7;
+-const SUBCMD_INJECT_FRAME: u32 = 90;
++const SUBCMD_INJECT_RAW: u32 = 91;
+ 
+ /// `SIOCDEVPRIVATE + 1`: gen4m's private string commands.
+ const SIOCDEVPRIVATE_1: u32 = 0x89F1;
+@@ -122,12 +122,8 @@
+     }
+ 
+     fn send(&mut self, frame: Frame) -> Result<(), Frame> {
+-        // The firmware picks the rate, and builds the TX descriptor.
+-        let mut a = Attrs::new();
+-        a.u32(ATTR_IFINDEX, self.ifindex)
+-            .u32(ATTR_VENDOR_ID, VENDOR_MTK)
+-            .u32(ATTR_VENDOR_SUBCMD, SUBCMD_INJECT_FRAME)
+-            .bytes(ATTR_VENDOR_DATA, &frame.bytes);
++        // Rate selection remains in the driver; preserve the scheduler's ACK policy.
++        let a = injection_request(self.ifindex, &frame);
+         match self.genl.request(CMD_VENDOR, 0, &a) {
+             Ok(_) => Ok(()),
+             Err(e) if e.raw_os_error() == Some(nix::libc::ENOBUFS) => Err(frame),
+@@ -137,6 +133,19 @@
+             }
+         }
+     }
++}
++
++// Vendor 91 is provided by driver patch 0002; bit 0 suppresses hardware ACK retries.
++fn injection_request(ifindex: u32, frame: &Frame) -> Attrs {
++    let mut data = Vec::with_capacity(frame.bytes.len() + 1);
++    data.push(u8::from(frame.no_ack));
++    data.extend_from_slice(&frame.bytes);
++    let mut attrs = Attrs::new();
++    attrs.u32(ATTR_IFINDEX, ifindex)
++        .u32(ATTR_VENDOR_ID, VENDOR_MTK)
++        .u32(ATTR_VENDOR_SUBCMD, SUBCMD_INJECT_RAW)
++        .bytes(ATTR_VENDOR_DATA, &data);
++    attrs
+ }
+ 
+ /// Turns the firmware's sniffer on for `iface` and opens its device,
+@@ -460,12 +469,21 @@
+     }
+ 
+     #[test]
+-    fn a_vendor_command_carries_the_frame() {
+-        let mut a = Attrs::new();
+-        a.u32(ATTR_VENDOR_ID, VENDOR_MTK)
+-            .bytes(ATTR_VENDOR_DATA, &[0xd0; 24]);
+-        let got: Vec<_> = crate::netlink::attrs(&a.0).collect();
+-        assert_eq!(crate::netlink::as_u32(got[0].1), Some(0xce7));
+-        assert_eq!(got[1].1.len(), 24);
+-    }
+-}
++    fn raw_injection_preserves_ack_policy_and_frame() {
++        for no_ack in [false, true] {
++            let frame = Frame {
++                bytes: vec![0xd0; 24],
++                to: crate::radio::MacAddr::BROADCAST,
++                rate: owly_awdl::TxRate::BASIC,
++                no_ack,
++            };
++            let attrs = injection_request(7, &frame);
++            let got: Vec<_> = crate::netlink::attrs(&attrs.0).collect();
++            assert_eq!(crate::netlink::as_u32(got[0].1), Some(7));
++            assert_eq!(crate::netlink::as_u32(got[1].1), Some(0xce7));
++            assert_eq!(crate::netlink::as_u32(got[2].1), Some(91));
++            assert_eq!(got[3].1[0], u8::from(no_ack));
++            assert_eq!(&got[3].1[1..], &frame.bytes);
++        }
++    }
++}

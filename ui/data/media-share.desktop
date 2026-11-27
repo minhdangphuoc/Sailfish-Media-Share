@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Media Share
+Icon=media-share
+Exec=/usr/bin/sailjail -p media-share.desktop /usr/bin/media-share
+X-MeeGo-Logical-Id=media_share-ap-name
+X-MeeGo-Translation-Catalog=media-share
+
+[X-Sailjail]
+OrganizationName=org.mediashare
+ApplicationName=media-share
+Permissions=Internet;Documents;Downloads;Pictures;Videos;Music;MediaIndexing;RemovableMedia;MediaShare

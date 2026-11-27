@@ -1,0 +1,28 @@
+[Unit]
+Description=Media Share AirDrop
+Requires=dbus.service owlyd.service
+After=dbus.service owlyd.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=dbus
+BusName=org.mediashare.AirDrop
+# owly spools the compressed upload archive in an unlinked temp file. Keep it on the
+# state partition instead of a possibly RAM-backed /tmp.
+ExecStartPre=/bin/mkdir -p %S/mediashare-airdropd/tmp
+ExecStart=/usr/bin/mediashare-airdropd
+StateDirectory=mediashare-airdropd
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+Environment=RUST_LOG=info
+Environment=TMPDIR=%S/mediashare-airdropd/tmp
+# The app supplies media paths under the owner's home directory.
+ProtectHome=no
+ProtectSystem=full
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+build*/
+.build*/
+target/
+RPMS/
+.sfdk/
+.vscode/
+scratchpad/
+*.core
+*.ko
+*.log
+*.orig
+*.rej
+*.bak
+*.user
+documentation.list
+.DS_Store

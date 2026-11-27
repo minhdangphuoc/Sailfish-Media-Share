@@ -1,0 +1,1033 @@
+--- /dev/null
++++ b/include/nic/awdl_pn.h
+@@ -0,0 +1,159 @@
++/* Packet-number replay check for converted raw A-MSDU sub-frames (patch 0030).
++ * No kernel dependencies, so the driver and the host tests
++ * (addons/airdrop/kernel/tests) compile the same code.
++ *
++ * Why release order: in CCMP and GCMP the sequence number and retry bit are
++ * masked out of the authenticated data, so before reordering a retransmission
++ * (same PN) cannot be told from a replay with a forged sequence number. The
++ * check therefore runs on frames in release order, after the reorder buffer,
++ * per TID, exactly like mac80211's strict per-TID PN check.
++ *
++ * One MPDU becomes one or more sub-frames that share PN and sequence number:
++ * a single MSDU, or FIRST, MIDDLE..., LAST. Within a TID the PN of each new
++ * MPDU must be strictly above the last accepted one.
++ */
++#ifndef _AWDL_PN_H
++#define _AWDL_PN_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#else
++#include <stdbool.h>
++#include <stdint.h>
++#endif
++
++/* Payload formats as the driver defines them (nic_rx.h, asserted there). */
++#define AWDL_PN_PF_MSDU		0
++#define AWDL_PN_PF_LAST		1
++#define AWDL_PN_PF_MIDDLE	2
++#define AWDL_PN_PF_FIRST	3
++
++#define AWDL_PN_TIDS		8
++#define AWDL_PN_MASK		0xffffffffffffULL
++
++enum {
++	AWDL_PN_SEED,		/* first MPDU of the TID since a reset */
++	AWDL_PN_NEW,		/* PN above the last accepted one */
++	AWDL_PN_CONT,		/* continuation of the open MPDU */
++	AWDL_PN_DROP_OLD,	/* start of an MPDU with PN not above the last */
++	AWDL_PN_DROP_CONT,	/* continuation without a matching open MPDU */
++	AWDL_PN_DROP_HOLD,	/* inside the rekey hold */
++	AWDL_PN_DROP_ID,	/* station identity changed */
++	AWDL_PN_VERDICTS
++};
++
++static inline bool awdl_pn_dropped(int verdict)
++{
++	return verdict >= AWDL_PN_DROP_OLD;
++}
++
++/* The 48-bit PN of an RX status group 1: aucPN[0] is the least significant
++ * byte, as in qmRxPNtoU64(). Bytes 6..15 are not part of the PN.
++ */
++static inline uint64_t awdl_pn_from_bytes(const uint8_t b[6])
++{
++	return (uint64_t)b[0] | ((uint64_t)b[1] << 8) | ((uint64_t)b[2] << 16) |
++		((uint64_t)b[3] << 24) | ((uint64_t)b[4] << 32) |
++		((uint64_t)b[5] << 40);
++}
++
++struct awdl_pn_tid {
++	uint64_t pn;
++	uint16_t sn;
++	uint8_t valid;
++	uint8_t open;
++};
++
++/* One decision for a sub-frame (pn != 0, pf in 0..3). State changes only on
++ * accept, except that DROP_OLD closes an open MPDU.
++ */
++static inline int awdl_pn_release(struct awdl_pn_tid *t, uint64_t pn,
++	uint16_t sn, uint8_t pf)
++{
++	if (pf == AWDL_PN_PF_MIDDLE || pf == AWDL_PN_PF_LAST) {
++		if (!t->valid || !t->open || pn != t->pn || sn != t->sn)
++			return AWDL_PN_DROP_CONT;
++		if (pf == AWDL_PN_PF_LAST)
++			t->open = 0;
++		return AWDL_PN_CONT;
++	}
++	if (!t->valid) {
++		t->valid = 1;
++		t->pn = pn;
++		t->sn = sn;
++		t->open = pf == AWDL_PN_PF_FIRST;
++		return AWDL_PN_SEED;
++	}
++	if (pn > t->pn) {
++		t->pn = pn;
++		t->sn = sn;
++		t->open = pf == AWDL_PN_PF_FIRST;
++		return AWDL_PN_NEW;
++	}
++	t->open = 0;
++	return AWDL_PN_DROP_OLD;
++}
++
++/* All TIDs of one role, with the identity they were seeded for and the rekey
++ * generation they belong to.
++ */
++struct awdl_pn_table {
++	struct awdl_pn_tid tid[AWDL_PN_TIDS];
++	uint32_t gen;
++	uint8_t ident_valid;
++	uint8_t wlan;
++	uint8_t sta;
++};
++
++static inline void awdl_pn_table_clear(struct awdl_pn_table *t)
++{
++	unsigned int i;
++
++	for (i = 0; i < AWDL_PN_TIDS; i++) {
++		t->tid[i].pn = 0;
++		t->tid[i].sn = 0;
++		t->tid[i].valid = 0;
++		t->tid[i].open = 0;
++	}
++	t->ident_valid = 0;
++}
++
++/* Verdict for one marked sub-frame reaching release. gen_now is the current
++ * rekey generation and in_hold says whether the rekey hold is running. A
++ * generation change clears every TID first (*reset set). Inside the hold
++ * nothing is accepted and nothing is seeded. A change of WLAN index or
++ * station record resets the table and drops the frame; the next accepted
++ * frame seeds the new identity. A dropped frame changes nothing (except that
++ * DROP_OLD closes an open MPDU and a reset clears the table).
++ */
++static inline int awdl_pn_table_check(struct awdl_pn_table *t, uint32_t gen_now,
++	bool in_hold, uint8_t wlan, uint8_t sta, uint8_t tid, uint64_t pn,
++	uint16_t sn, uint8_t pf, bool *reset)
++{
++	int verdict;
++
++	*reset = false;
++	if (gen_now != t->gen) {
++		awdl_pn_table_clear(t);
++		t->gen = gen_now;
++		*reset = true;
++	}
++	if (in_hold)
++		return AWDL_PN_DROP_HOLD;
++	if (t->ident_valid && (t->wlan != wlan || t->sta != sta)) {
++		awdl_pn_table_clear(t);
++		*reset = true;
++		return AWDL_PN_DROP_ID;
++	}
++	if (tid >= AWDL_PN_TIDS)
++		return AWDL_PN_DROP_CONT;
++	verdict = awdl_pn_release(&t->tid[tid], pn, sn, pf);
++	if (!awdl_pn_dropped(verdict) && !t->ident_valid) {
++		t->ident_valid = 1;
++		t->wlan = wlan;
++		t->sta = sta;
++	}
++	return verdict;
++}
++
++#endif /* _AWDL_PN_H */
+--- /dev/null
++++ b/include/nic/awdl_rf_geom.h
+@@ -0,0 +1,181 @@
++/* Channel geometry table of the op6 RF monitor role (patch 0030).
++ * No kernel dependencies, so the driver and the host tests
++ * (addons/airdrop/kernel/tests) compile the same code.
++ *
++ * awdl_rf_geom() turns the associated BSS geometry (band, primary channel,
++ * secondary-channel offset, VHT width code, centre channel S1 and S2) into the
++ * geometry sent to the firmware, or rejects it with a reason. It is an
++ * explicit table, not arithmetic, and it never guesses: anything it does not
++ * list is refused.
++ *
++ * Accepted (width code 0 is "20 or 40 MHz", as in the BSS record):
++ *   2.4 GHz  SCN: 20 MHz, S1 in {0, pri}; sent S1 = pri
++ *            SCA (pri 1..9) / SCB (pri 5..13): 40 MHz, centre pri+2 / pri-2,
++ *            S1 in {0, centre}; sent S1 = centre
++ *   5 GHz    SCN: 20 MHz as above
++ *            SCO equal to the channel's pair parity: 40 MHz, S1 in {0, c40}
++ *   5 GHz, width code 1 (80 MHz): SCO equal to the pair parity and S1 exactly
++ *            the 80 MHz centre
++ *   S2 must be 0 everywhere.
++ * Refused: 160 MHz, 80+80, width codes above 1, SCO "reserved", 6 GHz, band 0
++ * or above 3, channel 14, channels above 165 (CFG_SUPPORT_UNII4 is 0).
++ *
++ * The SCO is kept in the style of the BSS record (SCA/SCB by pair parity), the
++ * style device-proven at channel 36 / 80 MHz. Only 36 / 80 MHz has been run on
++ * a device; every other row is untested there ("validated" is set for it only).
++ *
++ * The function is idempotent on its own output: feeding an accepted output
++ * back in gives the same output, so a geometry that start accepted can always
++ * be checked again at stop.
++ */
++#ifndef _AWDL_RF_GEOM_H
++#define _AWDL_RF_GEOM_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#else
++#include <stdbool.h>
++#include <stdint.h>
++#endif
++
++/* Driver enum values (asserted in gl_vendor.c): ENUM_BAND, ENUM_CHANNEL_WIDTH,
++ * ENUM_CHNL_EXT.
++ */
++#define AWDL_RF_BAND_2G4	1
++#define AWDL_RF_BAND_5G		2
++#define AWDL_RF_CW_20_40	0
++#define AWDL_RF_CW_80		1
++#define AWDL_RF_SCN		0
++#define AWDL_RF_SCA		1
++#define AWDL_RF_SCB		3
++
++enum {
++	AWDL_RF_GEOM_OK,
++	AWDL_RF_GEOM_E_BAND,
++	AWDL_RF_GEOM_E_WIDTH,
++	AWDL_RF_GEOM_E_PRI,
++	AWDL_RF_GEOM_E_SCO,
++	AWDL_RF_GEOM_E_S1,
++	AWDL_RF_GEOM_E_S2
++};
++
++struct awdl_rf_geom {
++	uint8_t band, pri, sco, width, s1, s2;
++	uint8_t nsub;		/* 1, 2 or 4 */
++	uint8_t sub[4];		/* 20 MHz channels to check against the domain */
++	uint8_t dfs;		/* primary channel is a DFS channel */
++	uint8_t validated;	/* the one geometry run on a device */
++};
++
++struct awdl_rf_row5 {
++	uint8_t pri, c40, sco40, c80, dfs;	/* c40/c80 0: not available */
++};
++
++static const struct awdl_rf_row5 awdl_rf_rows5[] = {
++	{36, 38, AWDL_RF_SCA, 42, 0}, {40, 38, AWDL_RF_SCB, 42, 0},
++	{44, 46, AWDL_RF_SCA, 42, 0}, {48, 46, AWDL_RF_SCB, 42, 0},
++	{52, 54, AWDL_RF_SCA, 58, 1}, {56, 54, AWDL_RF_SCB, 58, 1},
++	{60, 62, AWDL_RF_SCA, 58, 1}, {64, 62, AWDL_RF_SCB, 58, 1},
++	{100, 102, AWDL_RF_SCA, 106, 1}, {104, 102, AWDL_RF_SCB, 106, 1},
++	{108, 110, AWDL_RF_SCA, 106, 1}, {112, 110, AWDL_RF_SCB, 106, 1},
++	{116, 118, AWDL_RF_SCA, 122, 1}, {120, 118, AWDL_RF_SCB, 122, 1},
++	{124, 126, AWDL_RF_SCA, 122, 1}, {128, 126, AWDL_RF_SCB, 122, 1},
++	{132, 134, AWDL_RF_SCA, 138, 1}, {136, 134, AWDL_RF_SCB, 138, 1},
++	{140, 142, AWDL_RF_SCA, 138, 1}, {144, 142, AWDL_RF_SCB, 138, 1},
++	{149, 151, AWDL_RF_SCA, 155, 0}, {153, 151, AWDL_RF_SCB, 155, 0},
++	{157, 159, AWDL_RF_SCA, 155, 0}, {161, 159, AWDL_RF_SCB, 155, 0},
++	{165, 0, 0, 0, 0},
++};
++
++static inline int awdl_rf_geom(uint8_t band, uint8_t pri, uint8_t sco,
++	uint8_t width, uint8_t s1, uint8_t s2, struct awdl_rf_geom *out)
++{
++	const struct awdl_rf_row5 *row = NULL;
++	unsigned int i;
++	uint8_t centre = 0, nsub, sub[4] = {0, 0, 0, 0};
++	uint8_t w = AWDL_RF_CW_20_40, o;
++
++	if (band != AWDL_RF_BAND_2G4 && band != AWDL_RF_BAND_5G)
++		return AWDL_RF_GEOM_E_BAND;
++	if (width != AWDL_RF_CW_20_40 &&
++	    !(width == AWDL_RF_CW_80 && band == AWDL_RF_BAND_5G))
++		return AWDL_RF_GEOM_E_WIDTH;
++
++	if (band == AWDL_RF_BAND_2G4) {
++		if (pri < 1 || pri > 13)
++			return AWDL_RF_GEOM_E_PRI;
++		if (sco == AWDL_RF_SCN) {
++			centre = pri;
++			nsub = 1;
++			sub[0] = pri;
++		} else if (sco == AWDL_RF_SCA && pri <= 9) {
++			centre = pri + 2;
++			nsub = 2;
++			sub[0] = pri;
++			sub[1] = pri + 4;
++		} else if (sco == AWDL_RF_SCB && pri >= 5) {
++			centre = pri - 2;
++			nsub = 2;
++			sub[0] = pri - 4;
++			sub[1] = pri;
++		} else {
++			return AWDL_RF_GEOM_E_SCO;
++		}
++		o = sco;
++	} else {
++		for (i = 0; i < sizeof(awdl_rf_rows5) / sizeof(awdl_rf_rows5[0]); i++)
++			if (awdl_rf_rows5[i].pri == pri)
++				row = &awdl_rf_rows5[i];
++		if (!row)
++			return AWDL_RF_GEOM_E_PRI;
++		if (width == AWDL_RF_CW_80) {
++			if (!row->c80)
++				return AWDL_RF_GEOM_E_PRI;
++			if (sco != row->sco40)
++				return AWDL_RF_GEOM_E_SCO;
++			if (s1 != row->c80)
++				return AWDL_RF_GEOM_E_S1;
++			centre = row->c80;
++			nsub = 4;
++			for (i = 0; i < 4; i++)
++				sub[i] = (uint8_t)(row->c80 - 6 + 4 * i);
++			w = AWDL_RF_CW_80;
++			o = sco;
++		} else if (sco == AWDL_RF_SCN) {
++			centre = pri;
++			nsub = 1;
++			sub[0] = pri;
++			w = AWDL_RF_CW_20_40;
++			o = AWDL_RF_SCN;
++		} else if (row->c40 && sco == row->sco40) {
++			centre = row->c40;
++			nsub = 2;
++			sub[0] = pri < row->c40 ? pri : (uint8_t)(pri - 4);
++			sub[1] = (uint8_t)(sub[0] + 4);
++			w = AWDL_RF_CW_20_40;
++			o = sco;
++		} else {
++			return AWDL_RF_GEOM_E_SCO;
++		}
++	}
++	if (s1 != 0 && s1 != centre)
++		return AWDL_RF_GEOM_E_S1;
++	if (s2)
++		return AWDL_RF_GEOM_E_S2;
++
++	out->band = band;
++	out->pri = pri;
++	out->sco = o;
++	out->width = w;
++	out->s1 = centre;
++	out->s2 = 0;
++	out->nsub = nsub;
++	for (i = 0; i < 4; i++)
++		out->sub[i] = sub[i];
++	out->dfs = band == AWDL_RF_BAND_5G && row && row->dfs;
++	out->validated = band == AWDL_RF_BAND_5G && pri == 36 &&
++		o == AWDL_RF_SCA && w == AWDL_RF_CW_80 && centre == 42;
++	return AWDL_RF_GEOM_OK;
++}
++
++#endif /* _AWDL_RF_GEOM_H */
+--- a/include/nic/awdl_census.h
++++ b/include/nic/awdl_census.h
+@@ -142,10 +142,11 @@
+ 	awdl_put16(body + 250, rxd_size);
+ }
+ 
+-/* Raw A-MSDU handling counters (patch 0029), one epoch like the census.
+- * A "candidate" is an untranslated QoS Data frame to our own MAC with the
+- * A-MSDU Present bit. Every candidate that reaches the data path ends in
+- * exactly one of: SANITY_*, MODE_OFF, GATE_*, PARSE_*, NORFB, OK.
++/* Raw A-MSDU handling counters (patch 0029, extended by 0030), one epoch like
++ * the census. A "candidate" is an untranslated QoS Data frame to our own MAC
++ * with the A-MSDU Present bit. Every candidate that reaches the data path ends
++ * in exactly one of: SANITY_*, MODE_OFF, GATE_* (incl. GATE_PN), PARSE_*,
++ * NORFB, OK.
+  * The order is the 0xa009 wire order; append only.
+  */
+ enum {
+@@ -173,6 +174,19 @@
+ 	AWDL_AMSDU_C_SEG_FIRST_OWN,	/* skipped first segment, RA is ours */
+ 	AWDL_AMSDU_C_SEG_FIRST_OTHER,
+ 	AWDL_AMSDU_C_SEG_FIRST_UNK,	/* skipped first segment, unreadable */
++	/* Patch 0030: packet-number replay check of converted sub-frames. */
++	AWDL_AMSDU_C_GATE_PN,		/* outcome: no usable PN, not converted */
++	AWDL_AMSDU_C_PN_MISSING_OBS,	/* observe mode: PN unusable, converted */
++	AWDL_AMSDU_C_PN_SEED,		/* first MPDU of a TID since a reset */
++	AWDL_AMSDU_C_PN_NEW,		/* PN above the last accepted one */
++	AWDL_AMSDU_C_PN_CONT,		/* continuation of the open MPDU */
++	AWDL_AMSDU_C_PN_DROP_OLD,	/* PN not above the last accepted one */
++	AWDL_AMSDU_C_PN_DROP_CONT,	/* continuation without an open MPDU */
++	AWDL_AMSDU_C_PN_DROP_HOLD,	/* inside the rekey hold */
++	AWDL_AMSDU_C_PN_DROP_ID,	/* station identity changed */
++	AWDL_AMSDU_C_PN_WOULD,		/* observe mode: verdict was a drop */
++	AWDL_AMSDU_C_PN_REKEY,		/* pairwise key installs seen */
++	AWDL_AMSDU_C_PN_RESET,		/* PN table clears */
+ 	AWDL_AMSDU_C_NUM
+ };
+ 
+--- a/include/nic/nic_rx.h
++++ b/include/nic/nic_rx.h
+@@ -1055,6 +1055,10 @@
+ 	 * in the range nicRxSetupRFB() zeroes; no receive decision reads it.
+ 	 */
+ 	u_int8_t fgAwdlSub;
++	/* 48-bit CCMP/GCMP PN of the MPDU a marked sub-frame came from (patch
++	 * 0030); 0 = none (open BSS). Read only when fgAwdlSub is set.
++	 */
++	uint64_t u8AwdlPn;
+ };
+ 
+ #if CFG_TCP_IP_CHKSUM_OFFLOAD
+@@ -1925,7 +1929,15 @@
+  * On NULL the RFB and its buffer are untouched unless fgAwdlSub is set.
+  * The remaining calls only count.
+  */
+-void nicRxAwdlRawAmsduSet(struct ADAPTER *ad, uint8_t on);
++void nicRxAwdlRawAmsduSet(struct ADAPTER *ad, uint8_t mode);
++/* Patch 0030. Set: mode 0 off, 1 enforce the PN check, 2 observe only (count
++ * the verdicts, never drop). PnDrop: true if the marked sub-frame, about to be
++ * delivered to the host, must be dropped. PnRekey: a pairwise key was
++ * installed; sub-frames decrypted with the old key must not seed the table.
++ */
++bool nicRxAwdlPnDrop(struct ADAPTER *ad, struct SW_RFB *rfb,
++	const void *site);
++void nicRxAwdlPnRekey(struct ADAPTER *ad);
+ struct SW_RFB *nicRxAwdlRawAmsdu(struct ADAPTER *ad, struct SW_RFB *rfb);
+ void nicRxAwdlAmsduSanity(struct ADAPTER *ad, struct SW_RFB *rfb);
+ void nicRxAwdlAmsduDst(struct SW_RFB *rfb, uint8_t null);
+--- a/nic/nic_rx.c
++++ b/nic/nic_rx.c
+@@ -25,6 +25,7 @@
+ #include "wnm.h"
+ #include "awdl_census.h"
+ #include "awdl_amsdu.h"
++#include "awdl_pn.h"
+ /* The sub-frame loop in nicRxProcessDataPacket cannot coexist with the early
+  * return of the SYSDVT block there, so the raw A-MSDU handler is compiled out
+  * together with it.
+@@ -1998,6 +1999,14 @@
+ 	prRetSwRfb = prSwRfbListHead;
+ 
+ 	while (prRetSwRfb) {
++#if CFG_SUPPORT_ICS
++		/* Converted sub-frames: strict per-TID PN check in release order */
++		if (unlikely(prRetSwRfb->fgAwdlSub) &&
++		    prRetSwRfb->eDst == RX_PKT_DESTINATION_HOST &&
++		    nicRxAwdlPnDrop(prAdapter, prRetSwRfb,
++			__builtin_return_address(0)))
++			prRetSwRfb->eDst = RX_PKT_DESTINATION_NULL;
++#endif
+ 		/**
+ 		 * Collect RXV information,
+ 		 * prAdapter->arStaRec[i].u4RxV[*] updated.
+@@ -2232,7 +2241,20 @@
+ static atomic_t awdlAmsdu[AWDL_AMSDU_C_NUM];
+ static atomic_t awdlAmsduLogged;
+ static struct ADAPTER *awdl_amsdu_owner;
++/* 0: off, 1: enforce the PN check, 2: observe only. Written before the owner. */
++static uint8_t awdl_amsdu_mode = 1;
+ static bool awdl_amsdu_cand(struct ADAPTER *ad, struct SW_RFB *rfb);
++static void awdl_census_pn(struct ADAPTER *ad, struct SW_RFB *rfb, int n);
++/* PN replay check (patch 0030), see awdl_pn.h; state below the observer. The
++ * rekey hold is derived, not measured: a frame decrypted with the old key can
++ * wait in the reorder buffer for QM_RX_BA_ENTRY_MISS_TIMEOUT_MS, so the hold
++ * must outlast twice that. It is logged with each epoch.
++ */
++#define AWDL_PN_REKEY_HOLD_MS 500
++#define AWDL_PN_LOG_MAX 64
++static atomic_t awdlPnLogged;
++static_assert(AWDL_PN_REKEY_HOLD_MS >= 2 * QM_RX_BA_ENTRY_MISS_TIMEOUT_MS,
++	"rekey hold covers the reorder timeout");
+ 
+ static_assert(AWDL_NOTE_NUM == AWDL_NOTE_COUNT, "census note count");
+ 
+@@ -2255,6 +2277,7 @@
+ 	for (i = 0; i < AWDL_AMSDU_C_NUM; i++)
+ 		atomic_set(&awdlAmsdu[i], 0);
+ 	atomic_set(&awdlAmsduLogged, 0);
++	atomic_set(&awdlPnLogged, 0);
+ }
+ 
+ void nicRxAwdlNote(uint8_t kind)
+@@ -2293,6 +2316,7 @@
+ 		rfb->u2SSN, rfb->ucTid, rfb->ucPayloadFormat, rfb->fgHdrTran,
+ 		length, rfb->u2RxByteCount, rfb->ucWlanIdx, rfb->ucStaRecIdx,
+ 		rfb->ucGroupVLD);
++	awdl_census_pn(ad, rfb, atomic_read(&awdlCensusLogged));
+ }
+ 
+ static bool awdl_diag_span(struct SW_RFB *rfb, const void *ptr,
+@@ -2306,6 +2330,39 @@
+ 		pos - base <= count && length <= count - (pos - base);
+ }
+ 
++/* Patch 0030, logging only: the PN (and Retry bit, 2 = unknown) of a census
++ * frame, so raw and translated frames can be compared. Only while the RF role
++ * handler is armed; census-only epochs print nothing extra.
++ */
++static void awdl_census_pn(struct ADAPTER *ad, struct SW_RFB *rfb, int n)
++{
++	const struct HW_MAC_RX_STS_GROUP_1 *g1 = rfb->prRxStatusGroup1;
++	uint32_t maximum = RX_GET_PACKET_MAX_SIZE(ad), retry = 2;
++	uint16_t fc;
++
++	if (READ_ONCE(awdl_amsdu_owner) != ad ||
++	    !(rfb->ucGroupVLD & BIT(RX_GROUP_VLD_1)) || !g1 ||
++	    !awdl_diag_span(rfb, g1, sizeof(*g1), maximum))
++		return;
++	if (rfb->fgHdrTran) {
++		if ((rfb->ucGroupVLD & BIT(RX_GROUP_VLD_4)) &&
++		    rfb->prRxStatusGroup4 &&
++		    awdl_diag_span(rfb, rfb->prRxStatusGroup4,
++			sizeof(*rfb->prRxStatusGroup4), maximum)) {
++			fc = HAL_RX_STATUS_GET_FRAME_CTL_FIELD(
++				rfb->prRxStatusGroup4);
++			retry = (fc >> 11) & 1;
++		}
++	} else if (rfb->pvHeader && rfb->u2PacketLen >= 2 &&
++		   awdl_diag_span(rfb, rfb->pvHeader, 2, maximum)) {
++		retry = (((const uint8_t *)rfb->pvHeader)[1] >> 3) & 1;
++	}
++	DBGLOG(INIT, INFO,
++		"AWDL census pn v=1 epoch=%u n=%d pn=%012llx retry=%u\n",
++		READ_ONCE(awdl_diag.epoch), n,
++		(unsigned long long)awdl_pn_from_bytes(g1->aucPN), retry);
++}
++
+ /* Counting pre-filter shared by every raw A-MSDU hook, so one frame is
+  * classified the same way at each stage. Reads only inside the advertised
+  * RFB extent; the racy read of the epoch's own MAC only affects counters.
+@@ -2327,6 +2384,7 @@
+ 	struct { struct ICS_BIN_LOG_HDR hdr; uint8_t body[AWDL_A009_BODY]; } rec;
+ 	uint32_t c[AWDL_AMSDU_C_NUM], i, parse = 0;
+ 	uint8_t on = READ_ONCE(awdl_amsdu_owner) == ad;
++	uint8_t mode = on ? READ_ONCE(awdl_amsdu_mode) : 0;
+ 
+ 	for (i = 0; i < AWDL_AMSDU_C_NUM; i++)
+ 		c[i] = atomic_read(&awdlAmsdu[i]);
+@@ -2355,6 +2413,18 @@
+ 		c[AWDL_AMSDU_C_DST_HOST], c[AWDL_AMSDU_C_DST_NULL],
+ 		c[AWDL_AMSDU_C_SEG_FIRST_OWN], c[AWDL_AMSDU_C_SEG_FIRST_OTHER],
+ 		c[AWDL_AMSDU_C_SEG_FIRST_UNK]);
++	DBGLOG(INIT, INFO,
++		"AWDL pn %s v=1 epoch=%u mode=%u seed=%u new=%u cont=%u "
++		"drop[old=%u cont=%u hold=%u id=%u] would=%u unchecked=%u "
++		"gate_pn=%u rekey=%u reset=%u hold_ms=%u\n",
++		end ? "end" : "begin", awdl_diag.epoch, mode,
++		c[AWDL_AMSDU_C_PN_SEED], c[AWDL_AMSDU_C_PN_NEW],
++		c[AWDL_AMSDU_C_PN_CONT], c[AWDL_AMSDU_C_PN_DROP_OLD],
++		c[AWDL_AMSDU_C_PN_DROP_CONT], c[AWDL_AMSDU_C_PN_DROP_HOLD],
++		c[AWDL_AMSDU_C_PN_DROP_ID], c[AWDL_AMSDU_C_PN_WOULD],
++		c[AWDL_AMSDU_C_PN_MISSING_OBS], c[AWDL_AMSDU_C_GATE_PN],
++		c[AWDL_AMSDU_C_PN_REKEY], c[AWDL_AMSDU_C_PN_RESET],
++		AWDL_PN_REKEY_HOLD_MS);
+ 	kalIcsWrite(ad->prGlueInfo, (char *)&rec, sizeof(rec.hdr) + sizeof(rec.body));
+ }
+ 
+@@ -2812,13 +2882,77 @@
+ 	RX_PAYLOAD_FORMAT_FIRST_SUB_AMSDU == 3, "awdl_amsdu_pf() values");
+ static_assert(sizeof(struct HW_MAC_RX_STS_GROUP_4) == AWDL_AMSDU_G4_LEN,
+ 	"group 4 size");
++static_assert(AWDL_PN_PF_MSDU == RX_PAYLOAD_FORMAT_MSDU &&
++	AWDL_PN_PF_LAST == RX_PAYLOAD_FORMAT_LAST_SUB_AMSDU &&
++	AWDL_PN_PF_MIDDLE == RX_PAYLOAD_FORMAT_MIDDLE_SUB_AMSDU &&
++	AWDL_PN_PF_FIRST == RX_PAYLOAD_FORMAT_FIRST_SUB_AMSDU,
++	"awdl_pn.h payload formats");
++static_assert(sizeof(struct HW_MAC_RX_STS_GROUP_1) == 16, "group 1 size");
++static_assert(CFG_RX_MAX_BA_TID_NUM <= AWDL_PN_TIDS, "PN table covers the gate TIDs");
++
++/* PN table of converted sub-frames, guarded by awdl_pn_lock, a leaf lock taken
++ * irqsave (RX runs in several contexts and the key hooks in others).
++ */
++static DEFINE_SPINLOCK(awdl_pn_lock);
++static struct awdl_pn_table awdl_pn;
++static uint32_t awdl_pn_gen;
++static unsigned long awdl_pn_rekey_at;
++static bool awdl_pn_rekeyed;
+ 
+-void nicRxAwdlRawAmsduSet(struct ADAPTER *ad, uint8_t on)
++/* mode: 0 off, 1 enforce the PN check, 2 observe only. Starting a role (a
++ * non-zero mode) clears the PN table; a renewal does not come through here.
++ */
++void nicRxAwdlRawAmsduSet(struct ADAPTER *ad, uint8_t mode)
+ {
+-	if (on)
++	unsigned long flags;
++
++	if (mode) {
++		spin_lock_irqsave(&awdl_pn_lock, flags);
++		awdl_pn_table_clear(&awdl_pn);
++		awdl_pn.gen = awdl_pn_gen;
++		spin_unlock_irqrestore(&awdl_pn_lock, flags);
++		WRITE_ONCE(awdl_amsdu_mode, mode);
+ 		WRITE_ONCE(awdl_amsdu_owner, ad);
+-	else if (READ_ONCE(awdl_amsdu_owner) == ad)
++	} else if (READ_ONCE(awdl_amsdu_owner) == ad) {
+ 		WRITE_ONCE(awdl_amsdu_owner, NULL);
++	}
++}
++
++/* A pairwise key was installed (ack of the add-key command, or the OID that
++ * queued it): converted sub-frames decrypted with the old key may still be in
++ * the host pipeline and must not seed the table of the new key's PN space.
++ * Leaf lock only; safe in any context.
++ */
++void nicRxAwdlPnRekey(struct ADAPTER *ad)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&awdl_pn_lock, flags);
++	awdl_pn_gen++;
++	awdl_pn_rekey_at = jiffies;
++	awdl_pn_rekeyed = true;
++	spin_unlock_irqrestore(&awdl_pn_lock, flags);
++	if (READ_ONCE(awdl_amsdu_owner) == ad)
++		atomic_inc(&awdlAmsdu[AWDL_AMSDU_C_PN_REKEY]);
++}
++
++/* The PN of the raw MPDU, when group 1 is readable (same n and cap as the
++ * main line). The Retry bit is read from the raw frame control.
++ */
++static void awdl_amsdu_pn_log(struct ADAPTER *ad, struct SW_RFB *rfb, int n)
++{
++	const struct HW_MAC_RX_STS_GROUP_1 *g1 = rfb->prRxStatusGroup1;
++	const uint8_t *frame = rfb->pvHeader;
++
++	if (!(rfb->ucGroupVLD & BIT(RX_GROUP_VLD_1)) || !g1 ||
++	    !awdl_diag_span(rfb, g1, sizeof(*g1), CFG_RX_MAX_PKT_SIZE))
++		return;
++	DBGLOG(INIT, INFO,
++		"AWDL amsdu pn v=1 epoch=%u n=%d sn=%u tid=%u key=%u retry=%u "
++		"pn=%012llx\n",
++		READ_ONCE(awdl_diag.epoch), n, rfb->u2SSN, rfb->ucTid,
++		rfb->ucKeyID, (frame[1] >> 3) & 1,
++		(unsigned long long)awdl_pn_from_bytes(g1->aucPN));
+ }
+ 
+ /* One numbered line per candidate, AWDL_AMSDU_LOG_MAX per epoch. res is the
+@@ -2844,6 +2978,7 @@
+ 		READ_ONCE(awdl_diag.epoch), n, rfb->u2SSN, rfb->ucTid, res, rej,
+ 		nsub, rfb->u2PacketLen, rfb->u2HeaderLen, (frame[1] >> 6) & 1,
+ 		rfb->ucSecMode, rfb->fgReorderBuffer, dw2);
++	awdl_amsdu_pn_log(ad, rfb, n);
+ 	if (!rej)
+ 		return;
+ 	for (i = 0; i < AWDL_AMSDU_REJ_NUM - 1; i++)
+@@ -2887,6 +3022,59 @@
+ 		AWDL_AMSDU_C_DST_HOST]);
+ }
+ 
++/* Release-order PN check of a marked sub-frame that is about to go to the
++ * host (patch 0030, decision in awdl_pn.h). site is the caller of
++ * nicRxIndicatePackets, logged to show which context released the batch.
++ * True: drop it. Observe mode only
++ * counts. Sub-frames without a PN (open BSS) and any frame once the role is
++ * over are not checked. Translated frames never get here.
++ */
++bool nicRxAwdlPnDrop(struct ADAPTER *ad, struct SW_RFB *rfb, const void *site)
++{
++	static const uint8_t counter[AWDL_PN_VERDICTS] = {
++		AWDL_AMSDU_C_PN_SEED, AWDL_AMSDU_C_PN_NEW,
++		AWDL_AMSDU_C_PN_CONT, AWDL_AMSDU_C_PN_DROP_OLD,
++		AWDL_AMSDU_C_PN_DROP_CONT, AWDL_AMSDU_C_PN_DROP_HOLD,
++		AWDL_AMSDU_C_PN_DROP_ID };
++	uint8_t mode = READ_ONCE(awdl_amsdu_mode);
++	unsigned long flags, now = jiffies;
++	uint64_t last = 0;
++	uint32_t tid = rfb->ucTid;
++	bool reset, hold;
++	int verdict, n;
++
++	if (!rfb->u8AwdlPn || READ_ONCE(awdl_amsdu_owner) != ad || !mode)
++		return false;
++	spin_lock_irqsave(&awdl_pn_lock, flags);
++	hold = awdl_pn_rekeyed && time_before(now, awdl_pn_rekey_at +
++		msecs_to_jiffies(AWDL_PN_REKEY_HOLD_MS));
++	if (tid < AWDL_PN_TIDS)
++		last = awdl_pn.tid[tid].pn;
++	verdict = awdl_pn_table_check(&awdl_pn, awdl_pn_gen, hold,
++		rfb->ucWlanIdx, rfb->ucStaRecIdx, rfb->ucTid, rfb->u8AwdlPn,
++		rfb->u2SSN, rfb->ucPayloadFormat, &reset);
++	spin_unlock_irqrestore(&awdl_pn_lock, flags);
++	if (reset)
++		atomic_inc(&awdlAmsdu[AWDL_AMSDU_C_PN_RESET]);
++	atomic_inc(&awdlAmsdu[counter[verdict]]);
++	n = atomic_inc_return(&awdlPnLogged);
++	if (n <= AWDL_PN_LOG_MAX)
++		DBGLOG(INIT, INFO,
++			"AWDL pn rel v=1 epoch=%u n=%d tid=%u sn=%u pf=%u "
++			"pn=%012llx last=%012llx verdict=%d site=%ps cpu=%u\n",
++			READ_ONCE(awdl_diag.epoch), n, tid, rfb->u2SSN,
++			rfb->ucPayloadFormat, (unsigned long long)rfb->u8AwdlPn,
++			(unsigned long long)last, verdict, site,
++			raw_smp_processor_id());
++	if (!awdl_pn_dropped(verdict))
++		return false;
++	if (mode == 2) {
++		atomic_inc(&awdlAmsdu[AWDL_AMSDU_C_PN_WOULD]);
++		return false;
++	}
++	return true;
++}
++
+ /* Counts only: is the first segment of a skipped multi-segment RX descriptor
+  * addressed to us? Parses a private copy of the RFB head, so the RFB that is
+  * about to be skipped is not written. len is the valid length of the segment.
+@@ -2928,6 +3116,23 @@
+ 		mode == CIPHER_SUITE_GCMP_128 || mode == CIPHER_SUITE_GCMP_256;
+ }
+ 
++/* The 48-bit PN of the raw MPDU from RX status group 1. Every precondition is
++ * required: group present and inside the buffer and before the header, key id
++ * 0..3, PN not zero. Reads only inside the advertised RFB extent.
++ */
++static bool awdl_amsdu_pn_read(struct SW_RFB *rfb, uint64_t *pn)
++{
++	const struct HW_MAC_RX_STS_GROUP_1 *g1 = rfb->prRxStatusGroup1;
++
++	if (!(rfb->ucGroupVLD & BIT(RX_GROUP_VLD_1)) || !g1 ||
++	    !awdl_diag_span(rfb, g1, sizeof(*g1), CFG_RX_MAX_PKT_SIZE) ||
++	    (const uint8_t *)g1 + sizeof(*g1) > (const uint8_t *)rfb->pvHeader ||
++	    rfb->ucKeyID > 3)	/* pairwise data keys use IDs 0..3 (4, 5 are IGTK) */
++		return false;
++	*pn = awdl_pn_from_bytes(g1->aucPN);
++	return *pn != 0;
++}
++
+ /* Eligibility over descriptor, station and BSS state. Returns 0 or the
+  * AWDL_AMSDU_C_GATE_* counter of the first failed rule. Reads only.
+  */
+@@ -2989,7 +3194,7 @@
+  */
+ static void awdl_amsdu_view(struct SW_RFB *rfb, const struct awdl_amsdu_hdr *hdr,
+ 	const uint8_t *src, const struct awdl_amsdu_sub *sub, uint32_t g4_off,
+-	uint8_t pf)
++	uint8_t pf, uint64_t pn)
+ {
+ 	struct HW_MAC_RX_STS_GROUP_4 *g4 =
+ 		(struct HW_MAC_RX_STS_GROUP_4 *)(rfb->pucRecvBuff + g4_off);
+@@ -3018,6 +3223,7 @@
+ 	/* Hardware checksum results described the MPDU; let the stack verify. */
+ 	for (i = 0; i < CSUM_TYPE_NUM; i++)
+ 		rfb->aeCSUM[i] = CSUM_RES_NONE;
++	rfb->u8AwdlPn = pn;
+ 	rfb->fgAwdlSub = TRUE;
+ }
+ 
+@@ -3043,7 +3249,8 @@
+ 	struct QUE que;
+ 	const uint8_t *frame;
+ 	uint32_t n = 0, i, pos, hdr_off, g4_off, len, gate, snap = 0;
+-	bool prot = false;
++	uint64_t pn = 0;
++	bool prot = false, no_pn = false;
+ 	int res;
+ 
+ 	if (!ad || !rfb || rfb->fgHdrTran)
+@@ -3061,6 +3268,18 @@
+ 		awdl_amsdu_done(ad, rfb, gate, 0, 0);
+ 		return NULL;
+ 	}
++	/* Protected BSS: the release-order PN check needs the PN. Without a
++	 * usable one the frame keeps its previous handling (enforce), or is
++	 * converted and counted as unchecked (observe).
++	 */
++	if (prot && !awdl_amsdu_pn_read(rfb, &pn)) {
++		pn = 0;
++		if (READ_ONCE(awdl_amsdu_mode) != 2) {
++			awdl_amsdu_done(ad, rfb, AWDL_AMSDU_C_GATE_PN, 0, 0);
++			return NULL;
++		}
++		no_pn = true;
++	}
+ 	frame = rfb->pvHeader;
+ 	len = rfb->u2PacketLen;
+ 	hdr_off = (uint32_t)(frame - rfb->pucRecvBuff);
+@@ -3126,7 +3345,7 @@
+ 		clone->ucRxMcs = rfb->ucRxMcs;
+ 		clone->rIntTime = rfb->rIntTime;
+ 		awdl_amsdu_view(clone, &hdr, frame, &sub, g4_off,
+-			awdl_amsdu_pf(i, n));
++			awdl_amsdu_pf(i, n), pn);
+ 		QM_RX_SET_NEXT_SW_RFB(clone, NULL);
+ 		if (tail)
+ 			QM_RX_SET_NEXT_SW_RFB(tail, clone);
+@@ -3139,9 +3358,13 @@
+ 
+ 	/* Every check passed and every clone is built: convert the original. */
+ 	awdl_amsdu_done(ad, rfb, AWDL_AMSDU_C_OK, 0, n);
+-	awdl_amsdu_view(rfb, &hdr, frame, &first, g4_off, awdl_amsdu_pf(0, n));
++	awdl_amsdu_view(rfb, &hdr, frame, &first, g4_off, awdl_amsdu_pf(0, n),
++		pn);
+ 	for (i = 0; i < n; i++)
+ 		atomic_inc(&awdlAmsdu[AWDL_AMSDU_C_MSDU_OUT]);
++	if (no_pn)
++		for (i = 0; i < n; i++)
++			atomic_inc(&awdlAmsdu[AWDL_AMSDU_C_PN_MISSING_OBS]);
+ 	for (i = 0; i < snap; i++)
+ 		atomic_inc(&awdlAmsdu[AWDL_AMSDU_C_SNAP]);
+ 	for (i = snap; i < n; i++)
+--- a/nic/nic_cmd_event.c
++++ b/nic/nic_cmd_event.c
+@@ -6607,6 +6607,12 @@
+ 	if (!IS_BSS_INDEX_AIS(prAdapter, ucBssIdx))
+ 		return;
+ 
++#if CFG_SUPPORT_ICS
++	/* Pairwise key installed: restart the converted-frame PN tracking */
++	if (ucKeyType)
++		nicRxAwdlPnRekey(prAdapter);
++#endif
++
+ 	/* AIS only */
+ 	if (!ucKeyType && ucKeyId < 4) {
+ 		/* Only save data broadcast key info.
+--- a/common/wlan_oid.c
++++ b/common/wlan_oid.c
+@@ -2894,6 +2894,10 @@
+ 
+ 			/* wait for CMD Done ? */
+ 			prStaRec->fgTransmitKeyExist = TRUE;
++#if CFG_SUPPORT_ICS
++			/* Also covers a lost add-key event: see nic_rx.c */
++			nicRxAwdlPnRekey(prAdapter);
++#endif
+ 
+ 			kalMemCopy(prCmdKey->aucPeerAddr,
+ 				prNewKey->arBSSID,
+--- a/os/linux/gl_vendor.c
++++ b/os/linux/gl_vendor.c
+@@ -34,6 +34,7 @@
+ #include "gl_vendor.h"
+ #include "wlan_oid.h"
+ #include "rlm_domain.h"
++#include "awdl_rf_geom.h"
+ #if CFG_SUPPORT_CSI
+ #include "gl_csi.h"
+ #endif
+@@ -1300,7 +1301,8 @@
+ 	unsigned long expires;
+ 	uint8_t lease, rx;
+ 	bool active, failed;
+-	uint8_t flags;	/* start byte 3; bit 0: legacy raw A-MSDU handling */
++	uint8_t flags;	/* start byte 3; bit 0: legacy raw A-MSDU handling,
++			 * bit 1: PN check observe-only (patch 0030) */
+ } awdl_rf;
+ 
+ static void awdl_watchdog(struct work_struct *work);
+@@ -1831,25 +1833,14 @@
+ #endif
+ }
+ 
+-/* Op6 is a separate, default-off associated-80MHz monitor diagnostic. */
+-static bool awdl_rf_profile(uint8_t band, uint8_t primary, uint8_t sco,
+-	uint8_t width, uint8_t s1, uint8_t s2)
+-{
+-	static const uint8_t centers[] = {42, 58, 106, 122, 138, 155, 171};
+-	int delta = (int)primary - s1;
+-	unsigned int i;
+-
+-	if (band != BAND_5G || width != CW_80MHZ || s2 ||
+-	    !awdl_fixed_channel_supported(band, primary))
+-		return false;
+-	for (i = 0; i < ARRAY_SIZE(centers); i++)
+-		if (s1 == centers[i])
+-			break;
+-	if (i == ARRAY_SIZE(centers))
+-		return false;
+-	return ((delta == -6 || delta == 2) && sco == CHNL_EXT_SCA) ||
+-		((delta == -2 || delta == 6) && sco == CHNL_EXT_SCB);
+-}
++/* Op6 is a separate, default-off associated-BSS monitor diagnostic. The
++ * accepted channel geometries are the table in awdl_rf_geom.h; only 36 / 80 MHz
++ * has been run on a device.
++ */
++static_assert(AWDL_RF_BAND_2G4 == BAND_2G4 && AWDL_RF_BAND_5G == BAND_5G &&
++	AWDL_RF_CW_20_40 == CW_20_40MHZ && AWDL_RF_CW_80 == CW_80MHZ &&
++	AWDL_RF_SCN == CHNL_EXT_SCN && AWDL_RF_SCA == CHNL_EXT_SCA &&
++	AWDL_RF_SCB == CHNL_EXT_SCB, "awdl_rf_geom.h enum values");
+ 
+ /* Main thread: driver-negotiated geometry, never inferred from AP beacons. */
+ static uint32_t wlanoidAwdlRfSnapshot(struct ADAPTER *ad, void *buffer,
+@@ -1858,7 +1849,9 @@
+ 	struct AWDL_RF_SNAPSHOT *req = buffer;
+ 	struct BSS_INFO *bss, *other;
+ 	struct AIS_FSM_INFO *ais;
++	struct awdl_rf_geom geom;
+ 	uint8_t i, hw;
++	int reason;
+ 
+ 	*written = sizeof(*req);
+ 	if (!req || length != sizeof(*req))
+@@ -1876,21 +1869,30 @@
+ 	    bss->fgIsAisCsaPending || bss->fgIsAisSwitchingChnl)
+ 		return WLAN_STATUS_NOT_ACCEPTED;
+ 	if (ad->rWifiVar.eDbdcMode != ENUM_DBDC_MODE_DISABLED ||
+-	    aisGetLinkNum(ais) != 1 ||
+-	    !awdl_rf_profile(bss->eBand, bss->ucPrimaryChannel, bss->eBssSCO,
++	    aisGetLinkNum(ais) != 1)
++		return WLAN_STATUS_NOT_SUPPORTED;
++	reason = awdl_rf_geom(bss->eBand, bss->ucPrimaryChannel, bss->eBssSCO,
+ 		bss->ucVhtChannelWidth, bss->ucVhtChannelFrequencyS1,
+-		bss->ucVhtChannelFrequencyS2))
++		bss->ucVhtChannelFrequencyS2, &geom);
++	if (reason) {
++		DBGLOG_LIMITED(INIT, INFO,
++			"AWDL RF geometry reject v=1 reason=%d band=%u pri=%u sco=%u width=%u s1=%u s2=%u\n",
++			reason, bss->eBand, bss->ucPrimaryChannel, bss->eBssSCO,
++			bss->ucVhtChannelWidth, bss->ucVhtChannelFrequencyS1,
++			bss->ucVhtChannelFrequencyS2);
+ 		return WLAN_STATUS_NOT_SUPPORTED;
++	}
+ 	for (i = 0; i < MAX_BSSID_NUM; i++) {
+ 		other = GET_BSS_INFO_BY_INDEX(ad, i);
+ 		if (other && other != bss && other->fgIsInUse && IS_BSS_ACTIVE(other) &&
+ 		    other->eConnectionState == MEDIA_STATE_CONNECTED)
+ 			return WLAN_STATUS_NOT_SUPPORTED;
+ 	}
+-	/* Validate the full 80MHz block against the driver's regulatory domain. */
+-	for (i = 0; i < 4; i++)
+-		if (!rlmDomainIsLegalChannel(ad, bss->eBand,
+-		    bss->ucVhtChannelFrequencyS1 - 6 + i * 4))
++	/* Validate every 20 MHz channel of the block (1, 2 or 4) against the
++	 * driver's regulatory domain.
++	 */
++	for (i = 0; i < geom.nsub; i++)
++		if (!rlmDomainIsLegalChannel(ad, bss->eBand, geom.sub[i]))
+ 			return WLAN_STATUS_NOT_SUPPORTED;
+ 	hw = bss->eHwBandIdx;
+ 	if (hw == ENUM_BAND_AUTO)
+@@ -1898,12 +1900,12 @@
+ 	if (hw > 1)
+ 		return WLAN_STATUS_NOT_SUPPORTED;
+ 	kalMemZero(&req->mon, sizeof(req->mon));
+-	req->mon.ucBand = bss->eBand;
+-	req->mon.ucPriChannel = bss->ucPrimaryChannel;
+-	req->mon.ucSco = bss->eBssSCO;
+-	req->mon.ucChannelWidth = bss->ucVhtChannelWidth;
+-	req->mon.ucChannelS1 = bss->ucVhtChannelFrequencyS1;
+-	req->mon.ucChannelS2 = bss->ucVhtChannelFrequencyS2;
++	req->mon.ucBand = geom.band;
++	req->mon.ucPriChannel = geom.pri;
++	req->mon.ucSco = geom.sco;
++	req->mon.ucChannelWidth = geom.width;
++	req->mon.ucChannelS1 = geom.s1;
++	req->mon.ucChannelS2 = geom.s2;
+ 	req->mon.ucBandIdx = hw;
+ 	req->mon.fgDropFcsErrorFrame = 1;
+ 	kalMemCopy(req->bssid, bss->aucBSSID, sizeof(req->bssid));
+@@ -1954,6 +1956,7 @@
+ 	struct AWDL_RF_SNAPSHOT *req = buffer, fresh;
+ 	struct BSS_INFO *bss, *other;
+ 	struct AIS_FSM_INFO *ais;
++	struct awdl_rf_geom geom;
+ 	uint32_t ignored = 0, status;
+ 	uint8_t i;
+ 
+@@ -1983,14 +1986,21 @@
+ 			if (other && IS_BSS_ACTIVE(other))
+ 				return WLAN_STATUS_NOT_ACCEPTED;
+ 		}
++		/* The table maps its own outputs to themselves, so every
++		 * geometry that start accepted passes here unchanged.
++		 */
+ 		if (req->mon.ucBandIdx > 1 ||
+-		    !awdl_rf_profile(req->mon.ucBand, req->mon.ucPriChannel,
+-		    req->mon.ucSco, req->mon.ucChannelWidth,
+-		    req->mon.ucChannelS1, req->mon.ucChannelS2))
++		    awdl_rf_geom(req->mon.ucBand, req->mon.ucPriChannel,
++			req->mon.ucSco, req->mon.ucChannelWidth,
++			req->mon.ucChannelS1, req->mon.ucChannelS2, &geom) ||
++		    geom.sco != req->mon.ucSco ||
++		    geom.width != req->mon.ucChannelWidth ||
++		    geom.s1 != req->mon.ucChannelS1 ||
++		    geom.s2 != req->mon.ucChannelS2)
+ 			return WLAN_STATUS_INVALID_DATA;
+-		for (i = 0; i < 4; i++)
++		for (i = 0; i < geom.nsub; i++)
+ 			if (!rlmDomainIsLegalChannel(ad, req->mon.ucBand,
+-			    req->mon.ucChannelS1 - 6 + i * 4))
++			    geom.sub[i]))
+ 				return WLAN_STATUS_NOT_SUPPORTED;
+ 	}
+ 	req->mon.ucEnable = 0;
+@@ -2027,6 +2037,20 @@
+ 	return ret;
+ }
+ 
++/* UNTESTED ON DEVICE unless class=validated. */
++static void awdl_rf_geom_log(const struct CMD_MONITOR_SET_INFO *mon)
++{
++	struct awdl_rf_geom geom;
++
++	if (awdl_rf_geom(mon->ucBand, mon->ucPriChannel, mon->ucSco,
++	    mon->ucChannelWidth, mon->ucChannelS1, mon->ucChannelS2, &geom))
++		return;
++	DBGLOG(INIT, INFO,
++		"AWDL RF geometry v=1 class=%s dfs=%u band=%u pri=%u sco=%u width=%u s1=%u s2=%u\n",
++		geom.validated ? "validated" : "untested", geom.dfs, geom.band,
++		geom.pri, geom.sco, geom.width, geom.s1, geom.s2);
++}
++
+ static int awdl_rf_start_locked(struct GLUE_INFO *glue, uint8_t bss,
+ 	uint8_t lease, uint8_t rx, uint8_t flags)
+ {
+@@ -2051,7 +2075,9 @@
+ 		awdl_rf.flags = flags;
+ #if CFG_SUPPORT_ICS
+ 		/* The handler only runs inside the epoch begun next. */
+-		nicRxAwdlRawAmsduSet(glue->prAdapter, !(flags & 1));
++		/* flags bit 0: handler off; bit 1: PN check observe-only */
++		nicRxAwdlRawAmsduSet(glue->prAdapter,
++			(flags & 1) ? 0 : ((flags & 2) ? 2 : 1));
+ 		nicRxAwdlDiagBegin(glue->prAdapter, snapshot.own, snapshot.bssid);
+ #endif
+ 		awdl_rf.active = true;
+@@ -2064,6 +2090,7 @@
+ 			bss, snapshot.mon.ucPriChannel, snapshot.mon.ucSco,
+ 			snapshot.mon.ucChannelWidth, snapshot.mon.ucChannelS1,
+ 			snapshot.mon.ucChannelS2, snapshot.mon.ucBandIdx);
++		awdl_rf_geom_log(&snapshot.mon);
+ 		if (awdl_monitor_send(glue, &snapshot.mon, 1) != WLAN_STATUS_SUCCESS) {
+ 			awdl_rf.failed = true;
+ 			return -EIO;
+@@ -2827,16 +2854,18 @@
+ 
+ /* Vendor94 op6: [action 0 stop/1 start/2 query][lease][rx_format][flags].
+  * Start requires a finite 1..60s lease and RX format1/2. Stop/query require zeros.
+- * flags is 0 except for start, where bit 0 selects the legacy handling of raw
+- * A-MSDUs (handler of patch 0029 off) for the role being started; a renewal
+- * must repeat the flags of the first start (-EBUSY otherwise).
++ * flags is 0 except for start, where 0 = handler on with the PN check
++ * enforced, 1 = legacy handling of raw A-MSDUs (handler of patch 0029 off),
++ * 2 = handler on, PN check observe-only (counted, never dropped), for the role
++ * being started; a renewal must repeat the flags of the first start (-EBUSY
++ * otherwise).
+  * Query is read-only: attr4,40 bytes: version,owned,lease-left,rx,bss,snapshot-valid,
+  * disable-pending,start flags, saved16-byte monitor geometry,current16-byte geometry.
+  * Legacy session/status/injection and standalone wire formats are unchanged.
+  */
+ static bool awdl_rf_check(const uint8_t *data, int len)
+ {
+-	if (len != 4 || data[0] > 4 || data[3] > (data[0] == 1 ? 1 : 0))
++	if (len != 4 || data[0] > 4 || data[3] > (data[0] == 1 ? 2 : 0))
+ 		return false;
+ 	if (data[0] == 1)
+ 		return data[1] >= 1 && data[1] <= 60 && data[2] >= 1 && data[2] <= 2;

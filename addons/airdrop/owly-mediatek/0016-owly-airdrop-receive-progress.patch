@@ -1,0 +1,229 @@
+diff -ruN a/crates/owly-airdrop/src/driver/receiver.rs b/crates/owly-airdrop/src/driver/receiver.rs
+--- a/crates/owly-airdrop/src/driver/receiver.rs	2026-11-12 15:21:59.588143753 +0200
++++ b/crates/owly-airdrop/src/driver/receiver.rs	2026-11-12 15:21:59.589281075 +0200
+@@ -30,6 +30,39 @@
+ /// 1 KiB/s, or it's ended: a trickle would otherwise hold it open for good.
+ const MIN_UPLOAD_BYTES: u64 = 32 << 10;
+ const RATE_WINDOW: Duration = Duration::from_secs(30);
++/// The least time between two [`ReceiverEvent::Progress`] of one upload.
++const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
++
++/// Decides when an upload's progress is worth an event: when it changed and
++/// `PROGRESS_INTERVAL` has passed since the last one.
++struct ProgressGate {
++    next: Instant,
++    last: Option<u64>,
++}
++
++impl ProgressGate {
++    fn new(now: Instant) -> Self {
++        ProgressGate { next: now, last: None }
++    }
++
++    fn due(&mut self, now: Instant, received: u64) -> bool {
++        if now < self.next || self.last == Some(received) {
++            return false;
++        }
++        self.next = now + PROGRESS_INTERVAL;
++        self.last = Some(received);
++        true
++    }
++
++    /// The closing event, unless `received` was just reported.
++    fn last_due(&mut self, received: u64) -> bool {
++        if self.last == Some(received) {
++            return false;
++        }
++        self.last = Some(received);
++        true
++    }
++}
+ 
+ #[derive(Debug, Clone)]
+ pub struct Options {
+@@ -88,6 +121,15 @@
+         id: u64,
+         urls: Vec<String>,
+     },
++    /// While an upload's body arrives, at most a few times a second, and
++    /// once more when it's complete. `received` counts compressed body
++    /// bytes; `total` is the request's `Content-Length`, `None` when it's
++    /// chunked. It can be dropped when the event channel is full.
++    Progress {
++        id: u64,
++        received: u64,
++        total: Option<u64>,
++    },
+     Received {
+         id: u64,
+         paths: Vec<PathBuf>,
+@@ -388,6 +430,7 @@
+         let mut eof = false;
+         // Upload bytes in the current rate window, and when it ends.
+         let mut window = (0u64, Instant::now() + RATE_WINDOW);
++        let mut gate = ProgressGate::new(Instant::now());
+         loop {
+             while let Some(event) = conn.poll() {
+                 match event {
+@@ -456,6 +499,7 @@
+                         Ok(s) => {
+                             staging = Some(s);
+                             window = (0, Instant::now() + RATE_WINDOW);
++                            gate = ProgressGate::new(Instant::now());
+                         }
+                         Err(e) => return self.fail(&mut tls, id, e).await,
+                     },
+@@ -480,6 +524,11 @@
+                         }
+                     }
+                     Event::UploadComplete => {
++                        if let Some((received, total)) = conn.upload_progress()
++                            && gate.last_due(received)
++                        {
++                            let _ = self.events.try_send(ReceiverEvent::Progress { id, received, total });
++                        }
+                         held.update(|s| s.busy = false);
+                         let result = staging.take().unwrap().finish().await;
+                         conn.finish_upload(result.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+@@ -504,6 +553,12 @@
+                     }
+                 }
+             }
++            if staging.is_some()
++                && let Some((received, total)) = conn.upload_progress()
++                && gate.due(Instant::now(), received)
++            {
++                let _ = self.events.try_send(ReceiverEvent::Progress { id, received, total });
++            }
+             let prompting = answer.is_some();
+             tokio::select! {
+                 read = tls.read(&mut buf), if !eof => {
+@@ -601,6 +656,19 @@
+ mod tests {
+     use super::*;
+ 
++    #[tokio::test]
++    async fn progress_is_throttled_and_skips_repeats() {
++        let t0 = Instant::now();
++        let mut gate = ProgressGate::new(t0);
++        assert!(gate.due(t0, 10));
++        assert!(!gate.due(t0 + Duration::from_millis(100), 20));
++        assert!(!gate.due(t0 + Duration::from_millis(300), 10));
++        assert!(gate.due(t0 + Duration::from_millis(300), 20));
++        // The closing event is sent unless it repeats the last.
++        assert!(!gate.last_due(20));
++        assert!(gate.last_due(30));
++    }
++
+     fn addr(n: u16) -> Ipv6Addr {
+         Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n)
+     }
+diff -ruN a/crates/owly-airdrop/src/proto/receiver.rs b/crates/owly-airdrop/src/proto/receiver.rs
+--- a/crates/owly-airdrop/src/proto/receiver.rs	2026-11-12 15:21:59.588430657 +0200
++++ b/crates/owly-airdrop/src/proto/receiver.rs	2026-11-12 15:21:59.589560994 +0200
+@@ -178,6 +178,9 @@
+     state: State,
+     slots: Slots,
+     events: VecDeque<Event>,
++    /// Upload body bytes decoded so far, and the body's declared length.
++    upload_received: u64,
++    upload_total: Option<u64>,
+ }
+ 
+ impl Connection {
+@@ -189,9 +192,18 @@
+             state: State::Head,
+             slots: Slots::default(),
+             events: VecDeque::new(),
++            upload_received: 0,
++            upload_total: None,
+         }
+     }
+ 
++    /// For an upload that has started: the body bytes (compressed archive)
++    /// decoded so far, and the body's `Content-Length`, or `None` when it's
++    /// chunked.
++    pub fn upload_progress(&self) -> Option<(u64, Option<u64>)> {
++        self.slots.upload.then_some((self.upload_received, self.upload_total))
++    }
++
+     pub fn is_closed(&self) -> bool {
+         matches!(self.state, State::Closed) && self.events.is_empty()
+     }
+@@ -598,6 +610,11 @@
+             }
+         };
+         self.slots.upload = true;
++        self.upload_received = 0;
++        self.upload_total = match head.body {
++            http::BodyKind::Length(n) => Some(n),
++            _ => None,
++        };
+         // UP-3.
+         if head.expect_continue {
+             self.transmit(http::CONTINUE.to_vec());
+@@ -656,6 +673,7 @@
+             match up.decoder.decode(&self.input) {
+                 Ok(s) if s.consumed > 0 => {
+                     up.pending.clear();
++                    self.upload_received += s.data.len() as u64;
+                     up.pending.extend_from_slice(&self.input[s.data]);
+                     up.pending_pos = 0;
+                     self.input.drain(..s.consumed);
+@@ -709,6 +727,56 @@
+     use super::*;
+     use std::collections::BTreeMap;
+ 
++    const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
++
++    fn drain(connection: &mut Connection) {
++        while connection.poll().is_some() {}
++    }
++
++    /// A connection that has accepted an `/Ask` for one file and is about to
++    /// see its `/Upload`.
++    fn accepted() -> Connection {
++        let mut connection = Connection::new(Arc::new(Config::new("Receiver")));
++        connection.ask(&offered(&[("a.txt", "./a.txt", false)]));
++        drain(&mut connection);
++        connection.accept();
++        drain(&mut connection);
++        connection
++    }
++
++    #[test]
++    fn upload_progress_counts_body_bytes_against_content_length() {
++        let mut connection = accepted();
++        assert_eq!(connection.upload_progress(), None);
++        connection.receive(
++            b"POST /Upload HTTP/1.1\r\nContent-Type: application/x-cpio\r\nContent-Length: 1000\r\n\r\n",
++        );
++        drain(&mut connection);
++        assert_eq!(connection.upload_progress(), Some((0, Some(1000))));
++        // A gzip header, in two reads.
++        connection.receive(&GZIP_HEADER[..6]);
++        drain(&mut connection);
++        assert_eq!(connection.upload_progress(), Some((6, Some(1000))));
++        connection.receive(&GZIP_HEADER[6..]);
++        drain(&mut connection);
++        assert_eq!(connection.upload_progress(), Some((10, Some(1000))));
++    }
++
++    #[test]
++    fn upload_progress_has_no_total_for_a_chunked_body() {
++        let mut connection = accepted();
++        connection.receive(
++            b"POST /Upload HTTP/1.1\r\nContent-Type: application/x-cpio\r\nTransfer-Encoding: chunked\r\n\r\n",
++        );
++        drain(&mut connection);
++        assert_eq!(connection.upload_progress(), Some((0, None)));
++        connection.receive(b"5\r\n");
++        connection.receive(&GZIP_HEADER[..5]);
++        connection.receive(b"\r\n");
++        drain(&mut connection);
++        assert_eq!(connection.upload_progress(), Some((5, None)));
++    }
++
+     fn offered(paths: &[(&str, &str, bool)]) -> plist::Value {
+         use plist::Value;
+         Value::Dict(BTreeMap::from([(

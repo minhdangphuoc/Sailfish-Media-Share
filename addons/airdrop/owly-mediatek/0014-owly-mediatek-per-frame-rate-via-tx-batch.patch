@@ -1,0 +1,178 @@
+--- a/crates/owly-radio/src/mediatek.rs	2026-11-12 14:00:47.035963568 +0200
++++ b/crates/owly-radio/src/mediatek.rs	2026-11-12 14:33:09.253766544 +0200
+@@ -53,6 +53,12 @@
+ /// MediaTek OUI and raw injection command: flag byte followed by the MPDU.
+ const VENDOR_MTK: u32 = 0x0000_0CE7;
+ const SUBCMD_INJECT_RAW: u32 = 91;
++/// Driver patch 0011's AWDL control command: `[op][payload]`; op 1 is TX_BATCH,
++/// 1..16 entries of `[flags][rate][le16 len][frame]`, replying how many it queued.
++const SUBCMD_AWDL_CTRL: u32 = 94;
++const AWDL_OP_TX_BATCH: u8 = 1;
++/// Attribute of the reply holding the number of frames queued.
++const ATTR_QUEUED: u16 = 1;
+ 
+ /// `SIOCDEVPRIVATE + 1`: gen4m's private string commands.
+ const SIOCDEVPRIVATE_1: u32 = 0x89F1;
+@@ -73,10 +79,14 @@
+     stream: ics::IcsStream,
+     /// Frames read and not yet handed out: a read may hold several records.
+     pending: VecDeque<Received>,
++    /// Send unicast data at the scheduler's per-frame rate through the driver's
++    /// TX_BATCH command (patch 0011), instead of vendor 91's lowest basic rate.
++    /// Set by `tx_rate` in radio.toml; cleared for good if the driver lacks it.
++    rated: bool,
+ }
+ 
+ impl MediatekAir {
+-    fn open(iface: &str) -> io::Result<MediatekAir> {
++    fn open(iface: &str, rated: bool) -> io::Result<MediatekAir> {
+         let ifindex = if_index(iface)?;
+         let genl = Genl::open("nl80211")?;
+         let ics = open_sniffer(iface)?;
+@@ -87,10 +97,56 @@
+             buf: vec![0; 64 * 1024],
+             stream: ics::IcsStream::default(),
+             pending: VecDeque::new(),
++            rated,
+         })
+     }
+ }
+ 
++/// The driver's per-frame rate selector (patch 0011): 0 keeps the driver default,
++/// 0x01..0x08 are OFDM 6..54 Mbit/s, 0x10..0x17 are HT MCS0..7. `None` for a rate it
++/// has no code for (two-stream MCS), which then keeps the default.
++fn batch_rate_code(rate: owly_awdl::TxRate) -> u8 {
++    match rate {
++        // Radiotap units of 500 kbit/s: 6, 9, 12, 18, 24, 36, 48, 54 Mbit/s.
++        owly_awdl::TxRate::Legacy(r) => match r {
++            12 => 0x01,
++            18 => 0x02,
++            24 => 0x03,
++            36 => 0x04,
++            48 => 0x05,
++            72 => 0x06,
++            96 => 0x07,
++            108 => 0x08,
++            _ => 0,
++        },
++        owly_awdl::TxRate::Ht { mcs, .. } if mcs <= 7 => 0x10 + mcs,
++        owly_awdl::TxRate::Ht { .. } => 0,
++    }
++}
++
++/// A TX_BATCH request holding one frame. Action frames and multicast keep the
++/// driver default rate, as before; only unicast data is rated.
++fn batch_request(ifindex: u32, frame: &Frame) -> Attrs {
++    let rate = if frame.is_action() || frame.to.is_multicast() {
++        0
++    } else {
++        batch_rate_code(frame.rate)
++    };
++    let mut data = Vec::with_capacity(frame.bytes.len() + 5);
++    data.push(AWDL_OP_TX_BATCH);
++    data.push(u8::from(frame.no_ack));
++    data.push(rate);
++    data.extend_from_slice(&(frame.bytes.len() as u16).to_le_bytes());
++    data.extend_from_slice(&frame.bytes);
++    let mut attrs = Attrs::new();
++    attrs
++        .u32(ATTR_IFINDEX, ifindex)
++        .u32(ATTR_VENDOR_ID, VENDOR_MTK)
++        .u32(ATTR_VENDOR_SUBCMD, SUBCMD_AWDL_CTRL)
++        .bytes(ATTR_VENDOR_DATA, &data);
++    attrs
++}
++
+ // This character device returns zero for an empty ring, not end-of-stream.
+ fn read_ics(fd: &OwnedFd, bytes: &mut [u8]) -> io::Result<usize> {
+     match nix::unistd::read(fd, bytes)? {
+@@ -125,6 +181,30 @@
+     }
+ 
+     fn send(&mut self, frame: Frame) -> Result<(), Frame> {
++        if self.rated {
++            let a = batch_request(self.ifindex, &frame);
++            match self.genl.request(CMD_VENDOR, 0, &a) {
++                Ok(reply) => {
++                    // The driver says how many of the (one) frame it took; none
++                    // means it is out of command descriptors, so try again later
++                    // instead of losing the frame as vendor 91 silently does.
++                    let queued = reply
++                        .iter()
++                        .flat_map(|m| crate::netlink::attrs(m))
++                        .find(|(t, _)| *t == ATTR_VENDOR_DATA)
++                        .and_then(|(_, d)| crate::netlink::attrs(d).find(|(t, _)| *t == ATTR_QUEUED))
++                        .and_then(|(_, v)| crate::netlink::as_u32(v));
++                    return if queued == Some(0) { Err(frame) } else { Ok(()) };
++                }
++                Err(e) if e.raw_os_error() == Some(nix::libc::ENOBUFS) => return Err(frame),
++                Err(e) => {
++                    // A driver without patch 0011 (or one that refuses this rate)
++                    // answers EOPNOTSUPP or EINVAL: use the old path from now on.
++                    tracing::warn!("TX_BATCH failed ({e}); sending at the driver's default rate");
++                    self.rated = false;
++                }
++            }
++        }
+         // Rate selection remains in the driver; preserve the scheduler's ACK policy.
+         let a = injection_request(self.ifindex, &frame);
+         match self.genl.request(CMD_VENDOR, 0, &a) {
+@@ -413,6 +493,15 @@
+     if let Some(rate) = cfg.tx_rate.as_deref().and_then(owly_awdl::TxRate::parse) {
+         awdl.rate = rate;
+     }
++    // Per-frame rates through driver patch 0011's TX_BATCH are always tried; a driver
++    // without it answers an error once and the backend falls back to vendor 91 (the
++    // driver's lowest basic rate). Without a `tx_rate` in radio.toml, unicast data goes
++    // at 24 Mbit/s: on the phone, 5 MiB took 8-14 s instead of 23 s, and 54, 36 and 18
++    // Mbit/s were slower (docs/airdrop-kernel-next.md, stage 3).
++    let rated = true;
++    if cfg.tx_rate.is_none() {
++        awdl.rate = owly_awdl::TxRate::Legacy(48);
++    }
+     awdl.accept_addba = cfg.aggregation.unwrap_or(false);
+     awdl.amsdu = cfg.tx_amsdu;
+     // The vendor command takes frames up to 2048 bytes.
+@@ -420,7 +509,7 @@
+     let rtnl = Rtnl::open().map_err(|e| Error::no_radio(format!("Couldn't start AWDL: {e}")))?;
+     let iface = station.to_string();
+     let node = Native::start_with(
+-        move || MediatekAir::open(&iface),
++        move || MediatekAir::open(&iface, rated),
+         AWDL_IFACE,
+         awdl,
+         peers,
+@@ -579,6 +668,33 @@
+     }
+ 
+     #[test]
++    fn batch_rate_codes_match_the_driver_selector() {
++        use owly_awdl::TxRate;
++        for (mbps, code) in [(6, 1), (9, 2), (12, 3), (18, 4), (24, 5), (36, 6), (48, 7), (54, 8)] {
++            assert_eq!(batch_rate_code(TxRate::parse(&mbps.to_string()).unwrap()), code);
++        }
++        assert_eq!(batch_rate_code(TxRate::parse("mcs0").unwrap()), 0x10);
++        assert_eq!(batch_rate_code(TxRate::parse("mcs7-sgi").unwrap()), 0x17);
++        assert_eq!(batch_rate_code(TxRate::parse("mcs12").unwrap()), 0); // driver default
++    }
++
++    #[test]
++    fn batch_request_rates_only_unicast_data() {
++        use crate::radio::MacAddr;
++        let peer: MacAddr = "02:11:22:33:44:55".parse().unwrap();
++        let data = |to, bytes: Vec<u8>| Frame { bytes, to, rate: owly_awdl::TxRate::parse("24").unwrap(), no_ack: true };
++        let unicast = batch_request(7, &data(peer, vec![0x08; 40]));
++        let multicast = batch_request(7, &data(MacAddr::BROADCAST, vec![0x08; 40]));
++        let action = batch_request(7, &data(peer, vec![0xd0; 40]));
++        let body = |a: &Attrs| crate::netlink::attrs(&a.0).nth(3).unwrap().1.to_vec();
++        let u = body(&unicast);
++        assert_eq!(&u[..5], &[AWDL_OP_TX_BATCH, 1, 0x05, 40, 0]); // op, no-ack, 24 Mbit/s, len
++        assert_eq!(body(&multicast)[2], 0); // multicast keeps the default
++        assert_eq!(body(&action)[2], 0); // action frames keep the default
++        assert_eq!(u.len(), 5 + 40);
++    }
++
++    #[test]
+     fn raw_injection_preserves_ack_policy_and_frame() {
+         for no_ack in [false, true] {
+             let frame = Frame {

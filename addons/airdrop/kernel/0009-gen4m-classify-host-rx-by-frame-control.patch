@@ -1,0 +1,14 @@
+--- a/nic/nic_rx.c
++++ b/nic/nic_rx.c
+@@ -2158,8 +2158,9 @@
+ 		return;
+ 	if (kalMemCmp(frame + 16, bssid, sizeof(bssid)))
+ 		return;
+-	if (data) {
+-		if ((fc & MASK_FC_TYPE) != MAC_FRAME_TYPE_DATA)
++	/* Firmware monitor traffic may use the data callback for management MPDUs. */
++	if ((fc & MASK_FC_TYPE) == MAC_FRAME_TYPE_DATA) {
++		if ((fc & MASK_FC_SUBTYPE_QOS_DATA) && len < WLAN_MAC_HEADER_QOS_LEN)
+ 			return;
+ 	} else if (frame[0] != 0xd0 || len < 29 ||
+ 		kalMemCmp(frame + 24, action, sizeof(action)))

@@ -1,0 +1,600 @@
+--- a/crates/owly-awdl/src/driver.rs
++++ b/crates/owly-awdl/src/driver.rs
+@@ -261,8 +261,8 @@
+             return;
+         }
+         match now {
+-            Some((master, wants)) => tracing::info!(
+-                "NO OVERLAP with {master} on ch {} - peer wants ch {wants}",
++            Some((master, wants)) => tracing::warn!(
++                "NO OVERLAP with {master} on ch {} - peer wants ch {wants}; it shares no slot with us and may never address us: put Wi-Fi on ch {wants} (6, 44 or 149) or use Fixed presence",
+                 self.node.config().radio.channel.0
+             ),
+             None => tracing::info!("overlap with the master's sequence again"),
+@@ -364,7 +364,7 @@
+             .node
+             .peers()
+             .filter(|p| p.valid)
+-            .map(|p| p.info())
++            .map(|p| self.node.describe(p.mac))
+             .collect();
+         self.peers.send_if_modified(|p| {
+             let changed = *p != peers;
+--- a/crates/owly-awdl/src/node.rs
++++ b/crates/owly-awdl/src/node.rs
+@@ -296,6 +296,22 @@
+         self.peers.get(&mac)
+     }
+ 
++    /// What a host is told about `peer`: its identity and how its announced
++    /// sequence relates to our radio's channel and to the master we follow.
++    pub fn describe(&self, mac: MacAddr) -> PeerInfo {
++        let Some(peer) = self.peers.get(&mac) else {
++            return Peer::new(mac, Time(0)).info();
++        };
++        let mut info = peer.info();
++        let home = self.cfg.radio.channel.0;
++        if let Some(s) = peer.sequence {
++            info.overlap_slots = Some(if home == 0 { 0 } else { s.count(home) as u8 });
++            info.dominant_channel = Some(s.dominant(home)).filter(|c| *c != 0);
++        }
++        info.sync_master = self.election.sync == mac;
++        info
++    }
++
+     pub fn election(&self) -> &Election {
+         &self.election
+     }
+@@ -350,6 +366,22 @@
+         self.cfg.radio.presence == Presence::Fixed
+     }
+ 
++    /// Whether multicast may go in `slot`. A fixed radio is on its channel in
++    /// every slot. A shared one goes only where it announces its channel, in
++    /// AWDL's multicast slots (0 and 10) when it has one of them, else in any
++    /// slot it has: sent where nobody on our channel is listening, it is lost.
++    fn multicast_slot(&self, slot: usize) -> bool {
++        if self.fixed() {
++            return true;
++        }
++        let on = |s: usize| self.sequence.channel(s) != 0;
++        if on(0) || on(10) {
++            matches!(slot % crate::channel::SLOTS, 0 | 10) && on(slot)
++        } else {
++            on(slot)
++        }
++    }
++
+     fn receive(&mut self, now: Time, rssi: Option<i8>, bytes: &[u8], out: &mut Vec<Action>) {
+         let parsed = match frame::parse(bytes) {
+             Ok(p) => p,
+@@ -443,7 +475,7 @@
+             }
+         }
+         if up {
+-            let info = peer.info();
++            let info = self.describe(src);
+             out.push(Action::PeerUp(info));
+             self.release_syns(src, out);
+         }
+@@ -751,7 +783,7 @@
+     }
+ 
+     /// AWDL-16: how long until multicast may go: in slots 0 and 10, where
+-    /// Apple devices send it, clear of a 16 TU guard. A fixed radio sends
++    /// Apple devices send it, that we announce, clear of a 16 TU guard. A fixed radio sends
+     /// it in any slot with the unicast guard, since the first AW may be all
+     /// a peer spends on its channel (patch `owl-03`).
+     fn multicast_wait(&self, now: Time) -> u64 {
+@@ -761,7 +793,7 @@
+             MULTICAST_GUARD_US
+         };
+         let wait = self.clock.edge_wait(now, guard);
+-        if wait > 0 || self.fixed() || matches!(self.clock.slot(now), 0 | 10) {
++        if wait > 0 || self.multicast_slot(self.clock.slot(now)) {
+             return wait;
+         }
+         self.clock.next_slot_us(now) + guard
+--- a/crates/owly-awdl/src/peer.rs
++++ b/crates/owly-awdl/src/peer.rs
+@@ -43,6 +43,15 @@
+     pub name: String,
+     pub devclass: u8,
+     pub rssi: Option<i8>,
++    /// How many of its 16 announced slots name our radio's channel: the
++    /// slots we could share with it. `None` until it has announced a
++    /// sequence. Announced scheduling, not measured airtime.
++    pub overlap_slots: Option<u8>,
++    /// The channel most of its announced slots name, `None` while unknown.
++    pub dominant_channel: Option<u8>,
++    /// Whether it is the sync master we follow. Together with
++    /// `overlap_slots == Some(0)` that is the `NO OVERLAP` condition.
++    pub sync_master: bool,
+ }
+ 
+ impl Peer {
+@@ -71,6 +80,9 @@
+             name: self.name.clone(),
+             devclass: self.devclass,
+             rssi: self.rssi,
++            overlap_slots: None,
++            dominant_channel: None,
++            sync_master: false,
+         }
+     }
+ 
+--- a/crates/owly-awdl/tests/node.rs
++++ b/crates/owly-awdl/tests/node.rs
+@@ -545,3 +545,121 @@
+         assert_eq!(answered, accept);
+     }
+ }
++
++fn multicast_slots(n: &mut Node, from: Time) -> std::collections::BTreeSet<usize> {
++    let group = MacAddr([0x33, 0x33, 0, 0, 0, 0xfb]);
++    let mut t = from;
++    let mut sent = std::collections::BTreeSet::new();
++    for i in 0..48u64 {
++        let mut p = Ipv6Packet::echo_request(US, PHONE, 1, i as u16, b"m");
++        p.dst = group;
++        n.handle(Input::Outbound { now: t, packet: p })
++            .for_each(drop);
++        let end = t.plus(SLOT_US);
++        while t < end {
++            for f in transmits(&tick(n, t)) {
++                if f.to == group {
++                    sent.insert(n.clock().slot(t));
++                }
++            }
++            t = t.plus(512);
++        }
++    }
++    sent
++}
++
++// spec: AWDL-12, AWDL-16
++#[test]
++fn a_shared_radio_sends_multicast_only_in_slots_it_announces() {
++    // The master is on 6 in slot 8 only: nobody on our channel listens in
++    // slots 0 and 10, so multicast goes in the one slot we share.
++    let mut n = node(6, Presence::Share);
++    let t = meet(&mut n, &seq(PHONE_SEQ));
++    assert_eq!(multicast_slots(&mut n, t), [8].into());
++    // The master is on 149 in slots 0 and 10: both are ours, and only they.
++    let mut n = node(149, Presence::Share);
++    let t = meet(&mut n, &seq(PHONE_SEQ));
++    let slots = multicast_slots(&mut n, t);
++    assert!(!slots.is_empty());
++    assert!(slots.iter().all(|s| [0, 10].contains(s)), "{slots:?}");
++}
++
++// spec: AWDL-12, AWDL-16
++#[test]
++fn a_shared_radio_sends_unicast_with_acks_and_only_in_slots_both_are_on_its_channel() {
++    let mut n = node(6, Presence::Share);
++    let mut t = meet(&mut n, &seq(PHONE_SEQ));
++    let mut slots = std::collections::BTreeSet::new();
++    for i in 0..4 {
++        let p = Ipv6Packet::echo_request(US, PHONE, 1, i, b"payload");
++        n.handle(Input::Outbound { now: t, packet: p })
++            .for_each(drop);
++        for _ in 0..(32 * SLOT_US / 256) {
++            t = t.plus(256);
++            let a = tick(&mut n, t);
++            let ours = transmits(&a)
++                .into_iter()
++                .find(|f| f.to == PHONE && f.bytes.ends_with(b"payload"))
++                .cloned();
++            if let Some(f) = ours {
++                assert!(!f.no_ack, "a shared radio waits for ACKs");
++                slots.insert(n.clock().slot(t));
++                break;
++            }
++        }
++        t = t.plus(SLOT_US);
++    }
++    assert_eq!(slots.into_iter().collect::<Vec<_>>(), [8]);
++}
++
++// spec: AWDL-12
++#[test]
++fn peer_info_reports_the_announced_overlap_with_the_master() {
++    // Shared on 6: one of the master's sixteen slots names 6.
++    let mut n = node(6, Presence::Share);
++    meet(&mut n, &seq(PHONE_SEQ));
++    let info = n.describe(PHONE);
++    assert_eq!(info.overlap_slots, Some(1));
++    assert_eq!(info.dominant_channel, Some(149));
++    assert!(info.sync_master);
++    // Fixed on 149 shares the master's five slots on it.
++    let mut n = node(149, Presence::Fixed);
++    meet(&mut n, &seq(PHONE_SEQ));
++    assert_eq!(n.describe(PHONE).overlap_slots, Some(5));
++    // Shared on 44, which the master never visits: NO OVERLAP shows as the
++    // sync master with no shared slot, and the channel to move to.
++    let mut n = node(44, Presence::Share);
++    meet(&mut n, &seq(PHONE_SEQ));
++    let info = n.describe(PHONE);
++    assert_eq!(info.overlap_slots, Some(0));
++    assert_eq!(info.dominant_channel, Some(149));
++    assert!(info.sync_master);
++    assert_eq!(n.no_overlap(), Some((PHONE, 149)));
++    // A peer that hasn't announced a sequence has no overlap to report.
++    let unknown = n.describe(MacAddr([9; 6]));
++    assert_eq!((unknown.overlap_slots, unknown.sync_master), (None, false));
++}
++
++// spec: AWDL-12
++#[test]
++fn a_shared_radio_returns_to_overlap_when_the_master_moves_to_its_channel() {
++    let mut n = node(44, Presence::Share);
++    meet(&mut n, &seq(PHONE_SEQ));
++    assert_eq!(n.no_overlap(), Some((PHONE, 149)));
++    let mut moved = PHONE_SEQ;
++    moved[1] = 44;
++    moved[2] = 44;
++    let t = START.plus(2_000_000);
++    feed(&mut n, t, &phone_frame(subtype::PSF, &seq(moved), 400 + 4 * 28, 64));
++    tick(&mut n, t.plus(100));
++    // The next tick's election adopts what the master now announces.
++    let t = START.plus(3_000_000);
++    feed(&mut n, t, &phone_frame(subtype::PSF, &seq(moved), 400 + 4 * 42, 64));
++    tick(&mut n, t);
++    assert_eq!(n.no_overlap(), None);
++    let mut want = [0; SLOTS];
++    want[1] = 44;
++    want[2] = 44;
++    assert_eq!(n.sequence().channels(), want);
++    assert_eq!(n.describe(PHONE).overlap_slots, Some(2));
++}
+--- a/crates/owly-radio/src/config.rs
++++ b/crates/owly-radio/src/config.rs
+@@ -11,8 +11,15 @@
+ //! tx_rate = "mcs7"         # the data frame rate
+ //! hostapd = "/usr/sbin/hostapd" # for a hidden AP, on cards with no ad-hoc mode; else found on PATH
+ //! tx_amsdu = true          # send unicast as A-MSDUs where the peer takes them
++//! presence = "fixed"       # mediatek only: "fixed" (default) or "shared", see below
+ //! ```
+ //!
++//! `presence` is read by the MediaTek backend alone. `"fixed"` announces the
++//! station's channel in all 16 slots, ranks masters metric-first and sends
++//! unicast without ACKs. `"shared"` follows the master's sequence, announces
++//! only its slots on our channel, ranks counter-first and sends with ACKs;
++//! it needs Wi-Fi on 6, 44 or 149, and is untested on the device.
++//!
+ //! `country` matters where the kernel's regulatory domain is the world's
+ //! (`00`), which allows no transmitting on 5 GHz: exclusive mode asks for it
+ //! and waits for the kernel to apply it before choosing a channel. Without
+@@ -46,6 +53,24 @@
+     pub hostapd: Option<PathBuf>,
+     #[serde(default)]
+     pub tx_amsdu: bool,
++    pub presence: Option<String>,
++}
++
++/// How the MediaTek backend is present on AWDL (`presence` in radio.toml).
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub enum MediatekPresence {
++    #[default]
++    Fixed,
++    Shared,
++}
++
++impl MediatekPresence {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            MediatekPresence::Fixed => "fixed",
++            MediatekPresence::Shared => "shared",
++        }
++    }
+ }
+ 
+ impl Config {
+@@ -70,9 +95,26 @@
+         }
+     }
+ 
++    /// The MediaTek backend's presence: fixed unless radio.toml says
++    /// `presence = "shared"`.
++    pub fn mediatek_presence(&self) -> Result<MediatekPresence, String> {
++        match self.presence.as_deref() {
++            None | Some("fixed") => Ok(MediatekPresence::Fixed),
++            Some("shared") => Ok(MediatekPresence::Shared),
++            Some(p) => Err(format!(
++                "{CONFIG}: presence is \"fixed\" or \"shared\", not {p:?}"
++            )),
++        }
++    }
++
+     /// The injection backend's settings, with the quirks table and its
+     /// overrides from `/etc/owly`.
+     pub fn settings(self, run_dir: RunDir) -> Result<Settings, String> {
++        if self.presence.is_some() {
++            return Err(format!(
++                "{CONFIG}: presence is for the mediatek backend only; the injection backend picks its own mode"
++            ));
++        }
+         if let Some(c) = &self.country
+             && !(c.len() == 2
+                 && c.bytes()
+@@ -162,9 +204,34 @@
+         let s = good.settings(run.clone()).unwrap();
+         assert_eq!(s.hostapd, crate::injection::hostapd());
+         let bad = Config {
++            presence: Some("shared".into()),
++            ..Config::default()
++        };
++        assert!(bad.settings(run.clone()).is_err());
++        let bad = Config {
+             tx_rate: Some("mcs20".into()),
+             ..Config::default()
+         };
+         assert!(bad.settings(run).is_err());
+     }
++
++    #[test]
++    fn mediatek_presence_defaults_to_fixed_and_is_checked() {
++        let with = |p: Option<&str>| Config {
++            presence: p.map(Into::into),
++            ..Config::default()
++        };
++        assert_eq!(with(None).mediatek_presence(), Ok(MediatekPresence::Fixed));
++        assert_eq!(with(Some("fixed")).mediatek_presence(), Ok(MediatekPresence::Fixed));
++        assert_eq!(with(Some("shared")).mediatek_presence(), Ok(MediatekPresence::Shared));
++        for bad in ["Shared", "", "share", "exclusive"] {
++            assert!(with(Some(bad)).mediatek_presence().is_err(), "{bad:?}");
++        }
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("radio.toml");
++        std::fs::write(&path, "backend = \"mediatek\"\npresence = \"shared\"\n").unwrap();
++        let config = Config::load(&path).unwrap();
++        assert_eq!(config.mediatek_presence(), Ok(MediatekPresence::Shared));
++        assert_eq!(config.mediatek(), Ok(true));
++    }
+ }
+--- a/crates/owly-radio/src/fake.rs
++++ b/crates/owly-radio/src/fake.rs
+@@ -100,6 +100,9 @@
+                 name: String::new(),
+                 devclass: 0,
+                 rssi: None,
++                overlap_slots: None,
++                dominant_channel: None,
++                sync_master: false,
+             })
+             .collect()
+     }
+--- a/crates/owly-radio/src/mediatek.rs
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -5,7 +5,10 @@
+ //! subcommand 91) that has the firmware transmit it on the station's
+ //! channel, and receives what the firmware's ICS sniffer delivers on
+ //! `/dev/fw_log_ics`. AWDL uses Fixed presence on the connected
+-//! station channel with a fixed announcement schedule. No manual channel
++//! station channel with a fixed announcement schedule, unless radio.toml
++//! says `presence = "shared"` (opt-in, untested on the device): then the node
++//! follows the master's sequence and announces only its slots on the station
++//! channel, which must be 6, 44 or 149. No manual channel
+ //! setting or per-slot radio hopping is used. There is no monitor
+ //! interface. `awdl0` is the same TAP device [`Native`] makes.
+ //!
+@@ -27,7 +30,7 @@
+ use tokio::sync::watch;
+ use tokio::task::JoinHandle;
+ 
+-use crate::config::{CONFIG, Config as RadioConfig};
++use crate::config::{CONFIG, Config as RadioConfig, MediatekPresence};
+ use crate::injection::AWDL_IFACE;
+ use crate::native::{Native, if_index, register};
+ use crate::netlink::{Attrs, Genl};
+@@ -230,12 +233,15 @@
+         let cfg = RadioConfig::load(std::path::Path::new(CONFIG))
+             .map_err(|e| Error::no_radio(format!("Owly's radio settings can't be read: {e}")))?;
+         let station = cfg.station.clone().unwrap_or_else(|| STATION.into());
++        let presence = cfg
++            .mediatek_presence()
++            .map_err(|e| Error::no_radio(format!("Owly's radio settings can't be read: {e}")))?;
+         let (peers_tx, peers) = watch::channel(Vec::new());
+         let (state_tx, state) = watch::channel(LinkState::Up);
+         let (stop, mut stopped) = watch::channel(false);
+         let (node, mac, channel) = {
+             let station = station.clone();
+-            tokio::task::spawn_blocking(move || start_node(&station, &cfg, peers_tx))
++            tokio::task::spawn_blocking(move || start_node(&station, &cfg, presence, peers_tx))
+                 .await
+                 .map_err(|e| Error::no_radio(e.to_string()))??
+         };
+@@ -253,9 +259,10 @@
+                         let actual = tokio::task::spawn_blocking(move || station_frequency(&System, &station))
+                             .await.ok().flatten();
+                         if actual.is_some() && actual != expected_freq {
+-                            state_tx.send_replace(LinkState::Lost(
+-                                "Wi-Fi channel changed during Fixed mode; restart the AirDrop session.".into(),
+-                            ));
++                            state_tx.send_replace(LinkState::Lost(format!(
++                                "Wi-Fi channel changed during {presence} mode; restart the AirDrop session.",
++                                presence = presence.as_str(),
++                            )));
+                             break;
+                         }
+                     },
+@@ -279,13 +286,16 @@
+             supervisor,
+             stop,
+         });
+-        tracing::info!("fixed mode up on {station}, channel {}", channel.0);
++        tracing::info!("{} mode up on {station}, channel {}", presence.as_str(), channel.0);
+         Ok(Link {
+             name: AWDL_IFACE.into(),
+             index,
+             mac,
+             addr: mac.link_local(),
+-            announce: Some(Announce::FIXED),
++            announce: Some(match presence {
++                MediatekPresence::Fixed => Announce::FIXED,
++                MediatekPresence::Shared => Announce::SHARED,
++            }),
+             peers,
+             state,
+         })
+@@ -339,18 +349,40 @@
+         || (149..=177).contains(&channel) && (channel - 149) % 4 == 0
+ }
+ 
++/// The channels Apple devices put AWDL slots on.
++pub fn airdrop_channel(channel: u8) -> bool {
++    matches!(channel, 6 | 44 | 149)
++}
++
++#[cfg(test)]
+ fn fixed_radio(freq: u32) -> Result<RadioConstraints, Error> {
++    radio_for(freq, MediatekPresence::Fixed)
++}
++
++fn radio_for(freq: u32, presence: MediatekPresence) -> Result<RadioConstraints, Error> {
+     let channel = Channel::from_freq_mhz(freq)
+         .filter(|c| supported_fixed_channel(c.0))
+         .ok_or_else(|| Error::not_now(
+             "Fixed mode requires a connected, supported 2.4/5 GHz Wi-Fi channel.",
+         ))?;
+-    Ok(RadioConstraints { channel, presence: Presence::Fixed })
++    match presence {
++        MediatekPresence::Fixed => Ok(RadioConstraints { channel, presence: Presence::Fixed }),
++        // The node can share only slots the master announces, and Apple
++        // devices announce 6, 44 and 149: elsewhere no slot is ever shared.
++        MediatekPresence::Shared if airdrop_channel(channel.0) => {
++            Ok(RadioConstraints { channel, presence: Presence::Share })
++        }
++        MediatekPresence::Shared => Err(Error::not_now(format!(
++            "Shared mode needs Wi-Fi on channel 6, 44 or 149, not {}: Apple devices share no AWDL slot with other channels. Move the router or set presence = \"fixed\".",
++            channel.0
++        ))),
++    }
+ }
+ 
+ fn start_node(
+     station: &str,
+     cfg: &RadioConfig,
++    presence: MediatekPresence,
+     peers: watch::Sender<Vec<owly_awdl::PeerInfo>>,
+ ) -> Result<(Native, crate::radio::MacAddr, Channel), Error> {
+     let ops = System;
+@@ -367,7 +399,7 @@
+             "Fixed mode requires a connected, supported 2.4/5 GHz Wi-Fi channel.",
+         ));
+     };
+-    let radio = fixed_radio(freq)?;
++    let radio = radio_for(freq, presence)?;
+     let mac = ops
+         .mac(station)
+         .ok_or_else(|| Error::no_radio(format!("{station} has no MAC address.")))?;
+@@ -429,7 +461,29 @@
+     }
+     caps.hardware = true;
+     caps.status = Some(Status::Untested);
+-    caps.mode = Some(Mode::Fixed);
++    let presence = match RadioConfig::load(std::path::Path::new(CONFIG))
++        .and_then(|c| c.mediatek_presence())
++    {
++        Ok(p) => p,
++        Err(e) => {
++            caps.missing.push(missing("backend", e));
++            MediatekPresence::Fixed
++        }
++    };
++    caps.presence = Some(presence.as_str());
++    caps.mode = Some(match presence {
++        MediatekPresence::Fixed => Mode::Fixed,
++        MediatekPresence::Shared => Mode::Shared,
++    });
++    if presence == MediatekPresence::Shared {
++        caps.issues.push(
++            "Shared presence is an opt-in experiment, untested on this phone: the node follows \
++             the master's slots and sends with ACKs. Whether it shares any slot with a peer is \
++             reported per peer (overlap_slots, sync_master); NO OVERLAP means overlap_slots is 0 \
++             for the sync master."
++                .into(),
++        );
++    }
+     if !std::path::Path::new(ICS_DEVICE).exists() {
+         caps.missing.push(missing(
+             "backend",
+@@ -437,7 +491,7 @@
+         ));
+     }
+     match station_frequency(&ops, station) {
+-        Some(freq) => match fixed_radio(freq) {
++        Some(freq) => match radio_for(freq, presence) {
+             Ok(radio) => caps.channel = Some(radio.channel.0),
+             Err(error) => caps.missing.push(missing("radio", error.to_string())),
+         },
+@@ -495,6 +549,36 @@
+     }
+ 
+     #[test]
++    fn shared_mode_needs_an_airdrop_channel_and_acks() {
++        for channel in [6u8, 44, 149] {
++            let freq = Channel(channel).freq_mhz().unwrap();
++            let radio = radio_for(freq, MediatekPresence::Shared).unwrap();
++            assert_eq!(radio.channel, Channel(channel));
++            assert_eq!(radio.presence, Presence::Share);
++            // Shared waits for ACKs and ranks counter-first, unlike Fixed.
++            let cfg = Config::new(crate::radio::MacAddr([2, 0, 0, 0, 0, 1]), "owly", radio);
++            assert!(!cfg.no_ack);
++            assert_eq!(cfg.radio.presence.ranking(), owly_awdl::election::Ranking::CounterFirst);
++            let fixed = Config::new(
++                crate::radio::MacAddr([2, 0, 0, 0, 0, 1]),
++                "owly",
++                radio_for(freq, MediatekPresence::Fixed).unwrap(),
++            );
++            assert!(fixed.no_ack);
++            assert_eq!(fixed.radio.presence, Presence::Fixed);
++        }
++        for channel in [1u8, 11, 36, 100, 165] {
++            let freq = Channel(channel).freq_mhz().unwrap();
++            let e = radio_for(freq, MediatekPresence::Shared).unwrap_err();
++            assert!(e.message.contains("6, 44 or 149"), "{}", e.message);
++            assert!(radio_for(freq, MediatekPresence::Fixed).is_ok());
++        }
++        assert!(radio_for(2484, MediatekPresence::Shared).is_err());
++        assert_eq!(Mode::Shared.to_string(), "shared");
++        assert!(airdrop_channel(44) && !airdrop_channel(36));
++    }
++
++    #[test]
+     fn raw_injection_preserves_ack_policy_and_frame() {
+         for no_ack in [false, true] {
+             let frame = Frame {
+--- a/crates/owly-radio/src/radio.rs
++++ b/crates/owly-radio/src/radio.rs
+@@ -107,6 +107,10 @@
+     pub status: Option<Status>,
+     /// How the radio would run.
+     pub mode: Option<Mode>,
++    /// MediaTek: the configured AWDL presence, `fixed` or `shared`. Peer
++    /// slot overlap, and so `NO OVERLAP`, is known only while a session
++    /// runs: see `PeerInfo::overlap_slots` and `sync_master`.
++    pub presence: Option<&'static str>,
+     /// The channel the session would run on.
+     pub channel: Option<u8>,
+     /// What nl80211 says the card can do.
+@@ -129,6 +133,7 @@
+             device: None,
+             status: None,
+             mode: None,
++            presence: None,
+             channel: None,
+             card: None,
+             hardware: false,
+--- a/crates/owly-radio/tests/injection.rs
++++ b/crates/owly-radio/tests/injection.rs
+@@ -455,6 +455,9 @@
+                 name: "iPhone".into(),
+                 devclass: 2,
+                 rssi: None,
++                overlap_slots: None,
++                dominant_channel: None,
++                sync_master: false,
+             };
+             peers.send_replace(vec![phone]);
+             let (fail, failed) = watch::channel(None);

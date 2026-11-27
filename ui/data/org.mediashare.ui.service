@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=org.mediashare.ui
+Exec=/usr/bin/invoker --type=generic --single-instance /usr/bin/sailjail -p media-share.desktop /usr/bin/media-share

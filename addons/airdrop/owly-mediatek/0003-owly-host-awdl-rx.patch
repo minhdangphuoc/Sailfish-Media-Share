@@ -1,0 +1,65 @@
+--- a/crates/owly-radio/src/ics.rs
++++ b/crates/owly-radio/src/ics.rs
+@@ -20,8 +20,18 @@
+             if record.len() < 16 + length {
+                 break;
+             }
+-            if u16::from_le_bytes([record[12], record[13]]) == 12 {
+-                frames.extend(parse_payload(&record[16..16 + length]));
++            let payload = &record[16..16 + length];
++            match u16::from_le_bytes([record[12], record[13]]) {
++                12 => frames.extend(parse_payload(payload)),
++                0xa001
++                    if (28..=2052).contains(&payload.len())
++                        && payload[0] == 1
++                        && payload[1] == 0
++                        && payload[3] == 0 =>
++                {
++                    frames.push((payload[4..].to_vec(), payload[2] as i8));
++                }
++                _ => {}
+             }
+             offset += 16 + length;
+         }
+@@ -104,6 +114,30 @@
+     }
+ 
+     #[test]
++    fn full_host_frame_survives_every_split_and_invalid_version_is_rejected() {
++        let mut record = vec![0; 16 + 4 + 1124];
++        record[..5].copy_from_slice(&[0x9a, 0xc9, 0xd9, 0x44, 1]);
++        record[12..14].copy_from_slice(&0xa001u16.to_le_bytes());
++        record[14..16].copy_from_slice(&1128u16.to_le_bytes());
++        record[16] = 1;
++        record[18] = 0x80;
++        record[20..].fill(0x55);
++        for split in 0..record.len() {
++            let mut stream = IcsStream::default();
++            assert!(stream.feed(&record[..split]).is_empty());
++            assert_eq!(
++                stream.feed(&record[split..]),
++                vec![(vec![0x55; 1124], -128)]
++            );
++        }
++        record[16] = 2;
++        assert!(IcsStream::default().feed(&record).is_empty());
++        record[16] = 1;
++        record[17] = 1;
++        assert!(IcsStream::default().feed(&record).is_empty());
++    }
++
++    #[test]
+     fn rejects_errors_truncation_and_malformed_blocks() {
+         for bytes in [record(200, false), record(28, true), record(0, false)] {
+             assert!(IcsStream::default().feed(&bytes).is_empty());
+--- a/crates/owly-radio/src/mediatek.rs
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -100,7 +100,7 @@
+                 Ok(Ok(0)) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                 Ok(Ok(n)) => {
+                     for (bytes, rssi) in self.stream.feed(&self.buf[..n]) {
+-                        self.pending.push_back(Received { bytes, rssi: Some(rssi) });
++                        self.pending.push_back(Received { bytes, rssi: (rssi != i8::MIN).then_some(rssi) });
+                     }
+                 }
+                 Ok(Err(e)) => {

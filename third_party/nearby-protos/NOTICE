@@ -1,0 +1,39 @@
+Media Share: third-party protocol definitions
+
+The .proto files in this directory are unmodified copies of Protocol Buffer
+definitions published by Google LLC. They are kept as the written source of
+truth for the wire formats implemented in src/transports/quickshare/. They are
+documentation here: they are not compiled, and the Quick Share transport uses
+a small hand-written reader and writer for the few messages it needs.
+
+Source repositories and files (fetched 2026-11-10 from raw.githubusercontent.com,
+default branch at the time of fetching):
+
+  offline_wire_formats.proto
+      https://github.com/google/nearby
+      connections/implementation/proto/offline_wire_formats.proto
+  wire_format.proto
+      https://github.com/google/nearby
+      sharing/proto/wire_format.proto
+  ukey2_ukey.proto, ukey2_securegcm.proto, ukey2_securemessage.proto,
+  ukey2_device_to_device_messages.proto
+      https://github.com/google/ukey2
+      src/main/proto/ukey.proto, securegcm.proto, securemessage.proto,
+      device_to_device_messages.proto
+      (renamed here with a "ukey2_" prefix to avoid name clashes)
+  sharing_enums.proto
+      https://github.com/google/nearby   proto/sharing_enums.proto
+  LICENSE-Apache-2.0
+      https://github.com/google/nearby  LICENSE
+
+Licence: Apache License, Version 2.0. A copy is in LICENSE-Apache-2.0 and at
+https://www.apache.org/licenses/LICENSE-2.0 . Each file keeps its original
+copyright header: "Copyright <year> Google LLC" (2020 to 2023).
+No changes were made to the file contents.
+
+Behavioural reference (not copied, read only): NearDrop by grishka,
+https://github.com/grishka/NearDrop (Unlicense, public domain).
+rquickshare (GPL-3.0) was not used.
+
+"Quick Share" and "Nearby Share" are trademarks of their owners. This project is
+not affiliated with or endorsed by Google.

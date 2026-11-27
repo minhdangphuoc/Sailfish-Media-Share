@@ -1,0 +1,371 @@
+diff --git a/os/linux/gl_vendor.c b/os/linux/gl_vendor.c
+--- a/os/linux/gl_vendor.c
++++ b/os/linux/gl_vendor.c
+@@ -1286,6 +1286,21 @@
+ 	uint8_t ucOk;
+ };
+ 
++struct AWDL_RF_SNAPSHOT {
++	struct CMD_MONITOR_SET_INFO mon;
++	uint8_t bss;
++	uint8_t bssid[6];
++};
++static void awdl_rf_watchdog(struct work_struct *work);
++static DECLARE_DELAYED_WORK(awdl_rf_wd, awdl_rf_watchdog);
++static struct {
++	struct GLUE_INFO *glue;
++	struct AWDL_RF_SNAPSHOT saved;
++	unsigned long expires;
++	uint8_t lease, rx;
++	bool active, failed;
++} awdl_rf;
++
+ static void awdl_watchdog(struct work_struct *work);
+ static DEFINE_MUTEX(awdl_lock);
+ static DECLARE_DELAYED_WORK(awdl_wd, awdl_watchdog);
+@@ -1814,6 +1829,197 @@
+ #endif
+ }
+ 
++/* Op6 is a separate, default-off associated-80MHz monitor diagnostic. */
++static bool awdl_rf_profile(uint8_t band, uint8_t primary, uint8_t sco,
++	uint8_t width, uint8_t s1, uint8_t s2)
++{
++	static const uint8_t centers[] = {42, 58, 106, 122, 138, 155, 171};
++	int delta = (int)primary - s1;
++	unsigned int i;
++
++	if (band != BAND_5G || width != CW_80MHZ || s2 ||
++	    !awdl_fixed_channel_supported(band, primary))
++		return false;
++	for (i = 0; i < ARRAY_SIZE(centers); i++)
++		if (s1 == centers[i])
++			break;
++	if (i == ARRAY_SIZE(centers))
++		return false;
++	return ((delta == -6 || delta == 2) && sco == CHNL_EXT_SCA) ||
++		((delta == -2 || delta == 6) && sco == CHNL_EXT_SCB);
++}
++
++/* Main thread: driver-negotiated geometry, never inferred from AP beacons. */
++static uint32_t wlanoidAwdlRfSnapshot(struct ADAPTER *ad, void *buffer,
++	uint32_t length, uint32_t *written)
++{
++	struct AWDL_RF_SNAPSHOT *req = buffer;
++	struct BSS_INFO *bss, *other;
++	struct AIS_FSM_INFO *ais;
++	uint8_t i, hw;
++
++	*written = sizeof(*req);
++	if (!req || length != sizeof(*req))
++		return WLAN_STATUS_INVALID_LENGTH;
++	if (!IS_BSS_INDEX_VALID(req->bss) || !IS_BSS_INDEX_AIS(ad, req->bss))
++		return WLAN_STATUS_INVALID_DATA;
++	bss = aisGetAisBssInfo(ad, req->bss);
++	ais = aisGetAisFsmInfo(ad, req->bss);
++	if (!bss || !ais || !bss->fgIsInUse || !IS_BSS_ACTIVE(bss) ||
++	    bss->eConnectionState != MEDIA_STATE_CONNECTED ||
++	    !bss->prStaRecOfAP || !bss->prStaRecOfAP->fgIsTxAllowed ||
++	    ais->eCurrentState != AIS_STATE_NORMAL_TR || ais->ucIsStaRoaming ||
++	    timerPendingTimer(&ais->rJoinTimeoutTimer) || ais->rPendingReqList.u4NumElem ||
++	    ais->fgIsChannelRequested || ais->fgIsChannelGranted ||
++	    bss->fgIsAisCsaPending || bss->fgIsAisSwitchingChnl)
++		return WLAN_STATUS_NOT_ACCEPTED;
++	if (ad->rWifiVar.eDbdcMode != ENUM_DBDC_MODE_DISABLED ||
++	    aisGetLinkNum(ais) != 1 ||
++	    !awdl_rf_profile(bss->eBand, bss->ucPrimaryChannel, bss->eBssSCO,
++		bss->ucVhtChannelWidth, bss->ucVhtChannelFrequencyS1,
++		bss->ucVhtChannelFrequencyS2))
++		return WLAN_STATUS_NOT_SUPPORTED;
++	for (i = 0; i < MAX_BSSID_NUM; i++) {
++		other = GET_BSS_INFO_BY_INDEX(ad, i);
++		if (other && other != bss && other->fgIsInUse && IS_BSS_ACTIVE(other) &&
++		    other->eConnectionState == MEDIA_STATE_CONNECTED)
++			return WLAN_STATUS_NOT_SUPPORTED;
++	}
++	/* Validate the full 80MHz block against the driver's regulatory domain. */
++	for (i = 0; i < 4; i++)
++		if (!rlmDomainIsLegalChannel(ad, bss->eBand,
++		    bss->ucVhtChannelFrequencyS1 - 6 + i * 4))
++			return WLAN_STATUS_NOT_SUPPORTED;
++	hw = bss->eHwBandIdx;
++	if (hw == ENUM_BAND_AUTO)
++		hw = ENUM_BAND_0;
++	if (hw > 1)
++		return WLAN_STATUS_NOT_SUPPORTED;
++	kalMemZero(&req->mon, sizeof(req->mon));
++	req->mon.ucBand = bss->eBand;
++	req->mon.ucPriChannel = bss->ucPrimaryChannel;
++	req->mon.ucSco = bss->eBssSCO;
++	req->mon.ucChannelWidth = bss->ucVhtChannelWidth;
++	req->mon.ucChannelS1 = bss->ucVhtChannelFrequencyS1;
++	req->mon.ucChannelS2 = bss->ucVhtChannelFrequencyS2;
++	req->mon.ucBandIdx = hw;
++	req->mon.fgDropFcsErrorFrame = 1;
++	kalMemCopy(req->bssid, bss->aucBSSID, sizeof(req->bssid));
++	return WLAN_STATUS_SUCCESS;
++}
++
++static int awdl_rf_snapshot(struct GLUE_INFO *glue, uint8_t bss,
++	struct AWDL_RF_SNAPSHOT *req)
++{
++	uint32_t written = 0, status;
++
++	kalMemZero(req, sizeof(*req));
++	req->bss = bss;
++	if (!glue || !glue->u4ReadyFlag)
++		return -EFAULT;
++	status = kalIoctl(glue, wlanoidAwdlRfSnapshot, req, sizeof(*req), &written);
++	if (status == WLAN_STATUS_NOT_SUPPORTED)
++		return -EOPNOTSUPP;
++	return status == WLAN_STATUS_SUCCESS ? 0 : -EBUSY;
++}
++
++static void awdl_rf_clear(void)
++{
++	awdl_rf.active = false;
++	awdl_rf.failed = false;
++	awdl_rf.lease = 0;
++	awdl_rf.rx = 0;
++#if CFG_SUPPORT_ICS
++	nicRxAwdlSetFormat(1);
++#endif
++}
++
++/* Never retune a changed station to stale saved geometry. Retain failed ownership. */
++static int awdl_rf_stop_locked(void)
++{
++	struct AWDL_RF_SNAPSHOT snapshot;
++	int ret;
++
++	if (!awdl_rf.active)
++		return 0;
++	ret = awdl_rf_snapshot(awdl_rf.glue, awdl_rf.saved.bss, &snapshot);
++	if (ret)
++		goto failed;
++	if (awdl_monitor_send(awdl_rf.glue, &snapshot.mon, 0) != WLAN_STATUS_SUCCESS) {
++		ret = -EIO;
++		goto failed;
++	}
++	awdl_rf.saved = snapshot;
++	awdl_rf_clear();
++	return 0;
++failed:
++	if (!awdl_rf.failed)
++		DBGLOG(INIT, WARN, "AWDL RF disable pending error=%d\n", ret);
++	awdl_rf.failed = true;
++	return ret;
++}
++
++static int awdl_rf_start_locked(struct GLUE_INFO *glue, uint8_t bss,
++	uint8_t lease, uint8_t rx)
++{
++	struct AWDL_RF_SNAPSHOT snapshot;
++	int ret;
++
++	if (awdl.active || awdl_st.active ||
++	    (awdl_rf.active && awdl_rf.glue != glue))
++		return -EBUSY;
++	if (!awdl_has_reader(glue))
++		return -EAGAIN;
++	ret = awdl_rf_snapshot(glue, bss, &snapshot);
++	if (ret)
++		return ret;
++	if (awdl_rf.active) {
++		if (awdl_rf.failed || kalMemCmp(&snapshot, &awdl_rf.saved, sizeof(snapshot)))
++			return -EBUSY;
++	} else {
++		awdl_rf.glue = glue;
++		awdl_rf.saved = snapshot;
++		awdl_rf.active = true;
++		awdl_rf.failed = false;
++		/* A failed transport can still have queued enable: own its cleanup. */
++		awdl_rf.expires = jiffies;
++		schedule_delayed_work(&awdl_rf_wd, msecs_to_jiffies(1000));
++		DBGLOG(INIT, INFO,
++			"AWDL RF snapshot bss=%u pri=%u sco=%u width=%u s1=%u s2=%u hw=%u\n",
++			bss, snapshot.mon.ucPriChannel, snapshot.mon.ucSco,
++			snapshot.mon.ucChannelWidth, snapshot.mon.ucChannelS1,
++			snapshot.mon.ucChannelS2, snapshot.mon.ucBandIdx);
++		if (awdl_monitor_send(glue, &snapshot.mon, 1) != WLAN_STATUS_SUCCESS) {
++			awdl_rf.failed = true;
++			return -EIO;
++		}
++	}
++	awdl_rf.rx = rx;
++	awdl_rf.lease = lease;
++	awdl_rf.expires = jiffies + lease * HZ;
++#if CFG_SUPPORT_ICS
++	nicRxAwdlSetFormat(rx);
++#endif
++	return 0;
++}
++
++static void awdl_rf_watchdog(struct work_struct *work)
++{
++	struct AWDL_RF_SNAPSHOT snapshot;
++
++	mutex_lock(&awdl_lock);
++	if (awdl_rf.active) {
++		if (awdl_rf.failed || time_after_eq(jiffies, awdl_rf.expires) ||
++		    !awdl_has_reader(awdl_rf.glue) ||
++		    awdl_rf_snapshot(awdl_rf.glue, awdl_rf.saved.bss, &snapshot) ||
++		    kalMemCmp(&snapshot, &awdl_rf.saved, sizeof(snapshot)))
++			awdl_rf_stop_locked();
++		if (awdl_rf.active)
++			schedule_delayed_work(&awdl_rf_wd, msecs_to_jiffies(1000));
++	}
++	mutex_unlock(&awdl_lock);
++}
++
+ /* awdl_lock held. Returns 0 once the session is over. */
+ static int awdl_session_stop_locked(uint8_t reason)
+ {
+@@ -1869,7 +2075,7 @@
+ 	uint8_t index = 0;
+ 	int ret;
+ 
+-	if (awdl_st.active)
++	if (awdl_st.active || awdl_rf.active)
+ 		return -EBUSY;
+ 
+ 	/* cleared first by wlanRemove()/wlanOffAtReset() */
+@@ -1952,6 +2158,7 @@
+ void awdlSessionTeardown(struct GLUE_INFO *glue)
+ {
+ 	unsigned long flags;
++	bool rf_ours = false;
+ 
+ 	/* Firmware is shut down/reset next, before the adapter is destroyed. */
+ 	if (awdl_st.ad && awdl_st.ad == glue->prAdapter) {
+@@ -1961,6 +2168,12 @@
+ 		awdl_st.ad = NULL;
+ 	}
+ 	mutex_lock(&awdl_lock);
++	if (awdl_rf.glue == glue) {
++		rf_ours = true;
++		if (awdl_rf.active)
++			awdl_rf_clear();
++		awdl_rf.glue = NULL;
++	}
+ 	if (awdl.glue == glue) {
+ 		if (awdl.active)
+ 			awdl_session_clear_locked(AWDL_STOP_DRIVER_DOWN);
+@@ -1972,6 +2185,8 @@
+ 	mutex_unlock(&awdl_lock);
+ 	cancel_delayed_work_sync(&awdl_wd);
+ 	cancel_delayed_work_sync(&awdl_oc_wd);
++	if (rf_ours)
++		cancel_delayed_work_sync(&awdl_rf_wd);
+ }
+ 
+ static struct GLUE_INFO *awdl_glue(struct wiphy *wiphy)
+@@ -2003,6 +2218,10 @@
+ 	if (glue->u4DevNum != 0)
+ 		return -EOPNOTSUPP;
+ 	mutex_lock(&awdl_lock);
++	if (awdl_rf.active) {
++		mutex_unlock(&awdl_lock);
++		return -EBUSY;
++	}
+ 	if (enable) {
+ 		/* as before: every enable request reaches the firmware */
+ 		ret = awdl_session_start_locked(glue, wdev, 0, true);
+@@ -2380,6 +2599,10 @@
+ 	if (glue->u4DevNum != 0)
+ 		return -EOPNOTSUPP;
+ 	mutex_lock(&awdl_lock);
++	if (awdl_rf.active) {
++		mutex_unlock(&awdl_lock);
++		return -EBUSY;
++	}
+ 	if (data[0]) {
+ 		ret = awdl_session_start_locked(glue, wdev, data[1], false);
+ 		if (!ret) {
+@@ -2508,7 +2731,7 @@
+ 			return -EAGAIN;
+ 	}
+ 	mutex_lock(&awdl_lock);
+-	if (req.action == 1 && awdl.active) {
++	if (req.action == 1 && (awdl.active || awdl_rf.active)) {
+ 		mutex_unlock(&awdl_lock);
+ 		return -EBUSY;
+ 	}
+@@ -2527,6 +2750,68 @@
+ 	return cfg80211_vendor_cmd_reply(skb);
+ }
+ 
++/* Vendor94 op6: [action 0 stop/1 start/2 query][lease][rx_format][0].
++ * Start requires a finite 1..60s lease and RX format1/2. Stop/query require zeros.
++ * Query is read-only: attr4,40 bytes: version,owned,lease-left,rx,bss,snapshot-valid,
++ * disable-pending,reserved, saved16-byte monitor geometry,current16-byte geometry.
++ * Legacy session/status/injection and standalone wire formats are unchanged.
++ */
++static bool awdl_rf_check(const uint8_t *data, int len)
++{
++	if (len != 4 || data[0] > 2 || data[3])
++		return false;
++	if (data[0] == 1)
++		return data[1] >= 1 && data[1] <= 60 && data[2] >= 1 && data[2] <= 2;
++	return !data[1] && !data[2];
++}
++
++static int awdl_rf_ctrl(struct wiphy *wiphy, struct wireless_dev *wdev,
++	const uint8_t *data, int len)
++{
++	struct GLUE_INFO *glue = awdl_glue(wiphy);
++	struct AWDL_RF_SNAPSHOT snapshot;
++	struct sk_buff *skb;
++	uint8_t status[40] = {1}, bss;
++	int ret = 0;
++
++	if (!awdl_rf_check(data, len))
++		return -EINVAL;
++	if (!glue || glue->u4DevNum != 0)
++		return -EFAULT;
++	if (wdev->iftype != NL80211_IFTYPE_STATION)
++		return -EOPNOTSUPP;
++	bss = wlanGetBssIdx(wdev->netdev);
++	mutex_lock(&awdl_lock);
++	if (data[0] == 1)
++		ret = awdl_rf_start_locked(glue, bss, data[1], data[2]);
++	else if (data[0] == 0)
++		ret = awdl_rf_stop_locked();
++	else {
++		status[1] = awdl_rf.active;
++		if (awdl_rf.active && time_before(jiffies, awdl_rf.expires))
++			status[2] = DIV_ROUND_UP(awdl_rf.expires - jiffies, HZ);
++		status[3] = awdl_rf.rx;
++		status[4] = awdl_rf.saved.bss;
++		status[6] = awdl_rf.failed;
++		kalMemCopy(&status[8], &awdl_rf.saved.mon, sizeof(snapshot.mon));
++		if (!awdl_rf_snapshot(glue, bss, &snapshot)) {
++			status[5] = 1;
++			kalMemCopy(&status[24], &snapshot.mon, sizeof(snapshot.mon));
++		}
++	}
++	mutex_unlock(&awdl_lock);
++	if (ret || data[0] != 2)
++		return ret;
++	skb = cfg80211_vendor_cmd_alloc_reply_skb(wiphy, nla_total_size(sizeof(status)));
++	if (!skb)
++		return -ENOMEM;
++	if (nla_put(skb, 4, sizeof(status), status)) {
++		kfree_skb(skb);
++		return -EMSGSIZE;
++	}
++	return cfg80211_vendor_cmd_reply(skb);
++}
++
+ /*----------------------------------------------------------------------------*/
+ /*!
+  * \brief AWDL add-on control. Vendor data = [u8 op][payload]; see the
+@@ -2542,6 +2827,8 @@
+ 		return -EINVAL;
+ 
+ 	switch (p[0]) {
++	case 6:
++		return awdl_rf_ctrl(wiphy, wdev, p + 1, data_len - 1);
+ 	case 5:
+ 		return awdl_st_ctrl(wiphy, wdev, p + 1, data_len - 1);
+ 	case AWDL_CTRL_OP_TX_BATCH:

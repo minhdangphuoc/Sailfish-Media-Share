@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.mediashare.MediaShare
+Exec=/usr/bin/media-shared
+SystemdService=media-shared.service

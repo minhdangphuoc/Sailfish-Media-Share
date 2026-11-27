@@ -1,0 +1,20 @@
+--- a/crates/owly-awdl/src/driver.rs
++++ b/crates/owly-awdl/src/driver.rs
+@@ -376,6 +376,17 @@
+     }
+ 
+     fn log_stats(&mut self) {
++        // Announced slots are diagnostic scheduling evidence, not measured airtime.
++        let ours = self.node.sequence().channels();
++        for peer in self.node.peers() {
++            let theirs = peer.sequence.map(|s| s.channels());
++            let overlap = theirs.map(|slots| slots.iter().zip(ours.iter())
++                .filter(|(a, b)| **a != 0 && a == b).count());
++            tracing::debug!(
++                "CHANNELDIAG peer={} valid={} mif={} v2={} peer_slots={:?} own_slots={:?} announced_overlap_slots={:?}/16 election={:?}",
++                peer.mac, peer.valid, peer.mif, peer.v2, theirs, ours, overlap, peer.election
++            );
++        }
+         let s = self.node.stats();
+         let l = &self.lateness;
+         tracing::info!(

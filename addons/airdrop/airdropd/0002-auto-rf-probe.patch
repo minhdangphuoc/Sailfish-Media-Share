@@ -1,0 +1,23 @@
+--- a/addons/airdrop/airdropd/src/main.rs
++++ b/addons/airdrop/airdropd/src/main.rs
+@@ -359,7 +359,7 @@
+                     .all(|m| m.get("id").and_then(|c| c.as_str()) != Some("backend"));
+                 // A running session already enabled this driver's monitor command.
+                 let supports_monitor = ics_present && (our_state == "running" && up
+-                    || matches!(tokio::task::spawn_blocking(|| monitor::supported(&monitor::station())).await,
++                    || matches!(tokio::task::spawn_blocking(move || monitor::supported(&monitor::station(), standalone)).await,
+                         Ok(Ok(true))));
+                 let ch = channel.as_u64();
+                 let supported_channel = ch
+@@ -1641,7 +1641,10 @@
+     /// firmware: an out-of-range argument is rejected with EINVAL by the patched
+     /// driver before anything is sent; a driver without the command answers
+     /// EOPNOTSUPP. Cheap and safe to call while a session runs.
+-    pub fn supported(station: &str) -> std::io::Result<bool> {
++    pub fn supported(station: &str, standalone_presence: bool) -> std::io::Result<bool> {
++        if standalone_presence || standalone() {
++            return owly_radio::mediatek::standalone_supported(station);
++        }
+         if station_rf() {
+             return rf_status(station).map(|s| s.geometry_valid());
+         }

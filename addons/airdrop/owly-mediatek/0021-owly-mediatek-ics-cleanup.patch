@@ -1,0 +1,247 @@
+Apply after 0020. Host-tested and briefly phone-tested; not installed permanently.
+Explicit OFF commands logged; discovery worked, 60s coexistence still incomplete.
+Explicitly stop the stock ICS capture feed before descriptor close, also on
+partial startup/registration failure. Remove the ignored, unsupported private
+SNIFFER command. No kernel or monitor/op5 ABI change. Exclusively owned receiver;
+SIGKILL/power loss bypasses destructors and is not solved by this patch.
+
+--- a/crates/owly-radio/src/mediatek.rs
++++ b/crates/owly-radio/src/mediatek.rs
+@@ -34,7 +34,7 @@
+ 
+ use crate::config::{CONFIG, Config as RadioConfig, MediatekPresence, TxRateChoice};
+ use crate::injection::AWDL_IFACE;
+-use crate::native::{Native, if_index, register};
++use crate::native::{Native, if_index};
+ use crate::netlink::{Attrs, Genl};
+ use crate::probe::missing;
+ use crate::quirks::Mode;
+@@ -62,11 +62,6 @@
+ /// Attribute of the reply holding the number of frames queued.
+ const ATTR_QUEUED: u16 = 1;
+ 
+-/// `SIOCDEVPRIVATE + 1`: gen4m's private string commands.
+-const SIOCDEVPRIVATE_1: u32 = 0x89F1;
+-/// The sniffer's own commands: mode MAC-ICS, on.
+-const SNIFFER_ON: &str = "SNIFFER=2-1-0-0-1-0-0-0-0-0";
+-const PRIV_CMD_SIZE: usize = 512;
+ /// `_IOW(0xfc, 1, int)` and `_IOW(0xfc, 0, int)`, whose argument is the
+ /// value itself.
+ const ICS_SET_LEVEL: u32 = 0x4004_fc01;
+@@ -76,7 +71,7 @@
+ struct MediatekAir {
+     genl: Genl,
+     ifindex: u32,
+-    ics: AsyncFd<OwnedFd>,
++    ics: AsyncFd<IcsDevice>,
+     buf: Vec<u8>,
+     stream: ics::IcsStream,
+     /// Frames read and not yet handed out: a read may hold several records.
+@@ -95,11 +90,11 @@
+         if standalone.is_some() && standalone_request(&mut genl, ifindex, 2, 0)?.active() {
+             return Err(io::Error::other("Standalone is already in use."));
+         }
+-        let ics = open_sniffer(iface)?;
++        let ics = open_sniffer()?;
+         let mut air = MediatekAir {
+             genl,
+             ifindex,
+-            ics: register(ics)?,
++            ics: register_ics(ics)?,
+             buf: vec![0; 64 * 1024],
+             stream: ics::IcsStream::default(),
+             pending: VecDeque::new(),
+@@ -291,7 +286,7 @@
+                 return Ok(rx);
+             }
+             let mut guard = self.ics.readable().await?;
+-            let read = guard.try_io(|fd| read_ics(fd.get_ref(), &mut self.buf));
++            let read = guard.try_io(|fd| read_ics(&fd.get_ref().fd, &mut self.buf));
+             match read {
+                 Ok(Ok(n)) => {
+                     for (bytes, rssi) in self.stream.feed(&self.buf[..n]) {
+@@ -364,43 +359,53 @@
+     attrs
+ }
+ 
+-/// Turns the firmware's sniffer on for `iface` and opens its device,
+-/// non-blocking.
+-fn open_sniffer(iface: &str) -> io::Result<OwnedFd> {
++// Closing /dev/fw_log_ics only drops its open count; explicitly stop the feed.
++struct IcsDevice {
++    fd: OwnedFd,
++    control: fn(&OwnedFd, u32, u32) -> io::Result<()>,
++}
++
++impl AsRawFd for IcsDevice {
++    fn as_raw_fd(&self) -> std::os::fd::RawFd {
++        self.fd.as_raw_fd()
++    }
++}
++
++impl Drop for IcsDevice {
++    fn drop(&mut self) {
++        if let Err(e) = (self.control)(&self.fd, ICS_ON_OFF, 0) {
++            tracing::warn!("ICS capture stop failed: {e}");
++        }
++    }
++}
++
++fn ics_control(fd: &OwnedFd, request: u32, value: u32) -> io::Result<()> {
++    #[allow(unsafe_code)]
++    // SAFETY: the stock ICS driver takes both ioctl arguments by value.
++    let result = unsafe {
++        nix::libc::ioctl(fd.as_raw_fd(), request as _, value as nix::libc::c_ulong)
++    };
++    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
++}
++
++fn enable_ics(fd: OwnedFd, control: fn(&OwnedFd, u32, u32) -> io::Result<()>) -> io::Result<IcsDevice> {
++    let device = IcsDevice { fd, control };
++    for request in [ICS_SET_LEVEL, ICS_ON_OFF] {
++        (device.control)(&device.fd, request, 1)?;
++    }
++    Ok(device)
++}
++
++fn register_ics(device: IcsDevice) -> io::Result<AsyncFd<IcsDevice>> {
++    #[allow(unsafe_code)]
++    // SAFETY: IcsDevice owns a stable descriptor until AsyncFd drops it.
++    unsafe { AsyncFd::register(device) }.map_err(|e| io::Error::other(e.to_string()))
++}
++
++/// Enables the stock ICS ioctl path; the private SNIFFER command is unsupported.
++fn open_sniffer() -> io::Result<IcsDevice> {
+     use nix::fcntl::{OFlag, open};
+-    use nix::libc;
+     use nix::sys::stat::Mode;
+-
+-    // struct priv_driver_cmd_s { char buf[512]; int used_len; int total_len; }
+-    let mut cmd = [0u8; PRIV_CMD_SIZE + 8];
+-    cmd[..SNIFFER_ON.len()].copy_from_slice(SNIFFER_ON.as_bytes());
+-    cmd[PRIV_CMD_SIZE + 4..].copy_from_slice(&(PRIV_CMD_SIZE as i32).to_ne_bytes());
+-    // struct ifreq: the name, then ifr_data.
+-    let mut ifreq = [0u8; 40];
+-    let name = iface.as_bytes();
+-    if name.len() >= libc::IFNAMSIZ {
+-        return Err(io::Error::other(format!(
+-            "{iface}: too long for an interface"
+-        )));
+-    }
+-    ifreq[..name.len()].copy_from_slice(name);
+-    let data = cmd.as_mut_ptr() as usize;
+-    ifreq[16..16 + size_of::<usize>()].copy_from_slice(&data.to_ne_bytes());
+-    let sock = nix::sys::socket::socket(
+-        nix::sys::socket::AddressFamily::Inet,
+-        nix::sys::socket::SockType::Datagram,
+-        nix::sys::socket::SockFlag::SOCK_CLOEXEC,
+-        None,
+-    )?;
+-    #[allow(unsafe_code)]
+-    // SAFETY: the driver copies a struct priv_driver_cmd_s in and out of
+-    // `ifr_data`, which points at `cmd`, as big as that struct and alive
+-    // through the call. Its reply says "Error executing command" though
+-    // the sniffer starts, so the result is ignored.
+-    let r = unsafe { libc::ioctl(sock.as_raw_fd(), SIOCDEVPRIVATE_1 as _, ifreq.as_mut_ptr()) };
+-    if r < 0 {
+-        tracing::debug!("SNIFFER: {}", io::Error::last_os_error());
+-    }
+ 
+     let fd = open(
+         ICS_DEVICE,
+@@ -408,18 +413,7 @@
+         Mode::empty(),
+     )
+     .map_err(|e| io::Error::other(format!("{ICS_DEVICE}: {e}")))?;
+-    for (request, value) in [(ICS_SET_LEVEL, 1), (ICS_ON_OFF, 1)] {
+-        #[allow(unsafe_code)]
+-        // SAFETY: both ioctls take their argument by value.
+-        let r = unsafe { libc::ioctl(fd.as_raw_fd(), request as _, value as libc::c_ulong) };
+-        if r < 0 {
+-            return Err(io::Error::other(format!(
+-                "{ICS_DEVICE}: {}",
+-                io::Error::last_os_error()
+-            )));
+-        }
+-    }
+-    Ok(fd)
++    enable_ics(fd, ics_control)
+ }
+ 
+ /// The MediaTek backend: owly-awdl on the station's own channel.
+@@ -799,6 +793,59 @@
+ mod tests {
+     use super::*;
+ 
++    std::thread_local! {
++        static ICS_CALLS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
++        static ICS_FAIL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
++    }
++
++    fn mock_ics(fd: &OwnedFd, request: u32, value: u32) -> io::Result<()> {
++        // The OFF request must run while the descriptor is still open.
++        assert!(nix::fcntl::fcntl(fd, nix::fcntl::FcntlArg::F_GETFD).is_ok());
++        ICS_CALLS.with(|calls| calls.borrow_mut().push((request, value)));
++        if value == 1 && ICS_FAIL.with(|fail| fail.get()) == Some(request) {
++            Err(io::Error::other("injected ICS setup failure"))
++        } else {
++            Ok(())
++        }
++    }
++
++    fn mock_ics_fd() -> OwnedFd {
++        std::fs::File::open("/dev/null").unwrap().into()
++    }
++
++    #[test]
++    fn ics_drop_disables_feed_before_close() {
++        ICS_CALLS.with(|calls| calls.borrow_mut().clear());
++        ICS_FAIL.with(|fail| fail.set(None));
++        let device = enable_ics(mock_ics_fd(), mock_ics).unwrap();
++        assert_eq!(ICS_CALLS.with(|calls| calls.borrow().len()), 2);
++        drop(device);
++        ICS_CALLS.with(|calls| assert_eq!(*calls.borrow(), [
++            (ICS_SET_LEVEL, 1), (ICS_ON_OFF, 1), (ICS_ON_OFF, 0),
++        ]));
++    }
++
++    #[test]
++    fn ics_partial_setup_failure_disables_feed() {
++        for request in [ICS_SET_LEVEL, ICS_ON_OFF] {
++            ICS_CALLS.with(|calls| calls.borrow_mut().clear());
++            ICS_FAIL.with(|fail| fail.set(Some(request)));
++            assert!(enable_ics(mock_ics_fd(), mock_ics).is_err());
++            ICS_CALLS.with(|calls| assert_eq!(calls.borrow().last(), Some(&(ICS_ON_OFF, 0))));
++        }
++        ICS_FAIL.with(|fail| fail.set(None));
++    }
++
++    #[tokio::test]
++    async fn ics_registration_failure_disables_feed() {
++        ICS_CALLS.with(|calls| calls.borrow_mut().clear());
++        ICS_FAIL.with(|fail| fail.set(None));
++        let device = enable_ics(mock_ics_fd(), mock_ics).unwrap();
++        // epoll cannot register /dev/null: exercise ownership on registration error.
++        assert!(register_ics(device).is_err());
++        ICS_CALLS.with(|calls| assert_eq!(calls.borrow().last(), Some(&(ICS_ON_OFF, 0))));
++    }
++
+     #[test]
+     fn automatic_connected_session_ends_on_loss_or_channel_change() {
+         assert!(!association_changed(Some(5180), Some(5180), true));
+--- a/docs/implementation.md
++++ b/docs/implementation.md
+@@ -63,3 +63,13 @@
+ of re-resolving configuration or association between acquire and monitor setup.
+ This allows the Media Share add-on to enable/disable its legacy connected monitor
+ only for Fixed, while owlyd owns the standalone monitor and lease together.
++
++## MediaTek capture cleanup
++
++The stock ICS character device's release operation only decrements its open
++count. Owly explicitly sends ICS_ON_OFF=0 before closing its receiver, including
++partial ioctl setup and asynchronous registration failures. The unsupported
++private SNIFFER command is omitted; the supported ICS ioctls enable the feed.
++The owned receiver is exclusive to this backend; do not run another ICS reader
++concurrently. Process termination that skips destructors still needs explicit
++recovery; this change does not establish that closing a descriptor resets firmware.

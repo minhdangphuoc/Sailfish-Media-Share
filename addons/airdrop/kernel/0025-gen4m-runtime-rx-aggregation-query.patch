@@ -1,0 +1,76 @@
+--- a/os/linux/include/gl_cmd_validate.h
++++ b/os/linux/include/gl_cmd_validate.h
+@@ -154,6 +154,7 @@
+ #define CMD_SET_BF			"SET_BF"
+ #define CMD_SET_NSS			"SET_NSS"
+ #define CMD_SET_AMSDU_TX		"SET_AMSDU_TX"
++#define CMD_GET_RX_AGG_POLICY		"GET_RX_AGG_POLICY"
+ #define CMD_SET_AMSDU_RX		"SET_AMSDU_RX"
+ #define CMD_SET_QOS			"SET_QOS"
+ #define CMD_GET_CNM			"GET_CNM"
+--- a/os/linux/include/gl_wext_priv.h
++++ b/os/linux/include/gl_wext_priv.h
+@@ -1031,6 +1031,8 @@
+ 	char *pcCommand, int i4TotalLen);
+ int priv_driver_set_amsdu_tx(struct net_device *prNetDev,
+ 	char *pcCommand, int i4TotalLen);
++int priv_driver_get_rx_agg_policy(struct net_device *prNetDev,
++	char *pcCommand, int i4TotalLen);
+ int priv_driver_set_amsdu_rx(struct net_device *prNetDev,
+ 	char *pcCommand, int i4TotalLen);
+ int priv_driver_set_ampdu_tx(struct net_device *prNetDev,
+--- a/os/linux/gl_cmd_validate.c
++++ b/os/linux/gl_cmd_validate.c
+@@ -2263,6 +2263,14 @@
+ 		.u4PolicySize = ARRAY_SIZE(set_flag_policy)
+ 	},
+ 	{
++		.pcCmdStr  = CMD_GET_RX_AGG_POLICY,
++		.pfHandler = priv_driver_get_rx_agg_policy,
++		.argPolicy = VERIFY_EXACT_ARG_NUM,
++		.ucArgNum  = COMMON_CMD_SET_ARG_NUM(1),
++		.policy    = NULL,
++		.u4PolicySize = 0
++	},
++	{
+ 		.pcCmdStr  = CMD_SET_AMSDU_RX,
+ 		.pfHandler = priv_driver_set_amsdu_rx,
+ 		.argPolicy = VERIFY_EXACT_ARG_NUM,
+--- a/os/linux/gl_wext_priv.c
++++ b/os/linux/gl_wext_priv.c
+@@ -15927,6 +15927,35 @@
+ }
+ 
+ 
++/* Runtime policy only; configuration records can predate firmware overrides. */
++int priv_driver_get_rx_agg_policy(struct net_device *prNetDev, char *pcCommand,
++				int i4TotalLen)
++{
++	struct GLUE_INFO *glue;
++	struct WIFI_VAR *var;
++	uint8_t mask = 7, he = 255, eht = 255;
++
++	if (!prNetDev || !pcCommand || i4TotalLen < 64)
++		return -EINVAL;
++	glue = *((struct GLUE_INFO **)netdev_priv(prNetDev));
++	if (!glue || !glue->prAdapter)
++		return -EINVAL;
++	var = &glue->prAdapter->rWifiVar;
++#if (CFG_SUPPORT_802_11AX == 1)
++	mask |= 8;
++	he = READ_ONCE(var->ucHeAmsduInAmpduRx);
++#endif
++#if (CFG_SUPPORT_802_11BE == 1)
++	mask |= 16;
++	eht = READ_ONCE(var->ucEhtAmsduInAmpduRx);
++#endif
++	return kalSnprintf(pcCommand, i4TotalLen,
++		"v=1 mask=%u rx=%u ht=%u vht=%u he=%u eht=%u",
++		mask, READ_ONCE(var->ucAmsduInAmpduRx),
++		READ_ONCE(var->ucHtAmsduInAmpduRx),
++		READ_ONCE(var->ucVhtAmsduInAmpduRx), he, eht);
++}
++
+ int priv_driver_set_amsdu_rx(struct net_device *prNetDev, char *pcCommand,
+ 			 int i4TotalLen)
+ {

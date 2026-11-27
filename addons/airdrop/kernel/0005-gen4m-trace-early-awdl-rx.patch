@@ -1,0 +1,109 @@
+--- a/nic/nic_rx.c
++++ b/nic/nic_rx.c
+@@ -2117,6 +2117,12 @@
+ 	ATOMIC_INIT(0), ATOMIC_INIT(0), ATOMIC_INIT(0)
+ };
+ 
++/* Entry/null/length/ICV/vendor127/Apple-AWDL/AWDL-BSSID management counters. */
++static atomic_t awdlRxEarly[7] = {
++	ATOMIC_INIT(0), ATOMIC_INIT(0), ATOMIC_INIT(0), ATOMIC_INIT(0),
++	ATOMIC_INIT(0), ATOMIC_INIT(0), ATOMIC_INIT(0)
++};
++
+ static void nicRxAwdlHeader(struct ADAPTER *ad, struct ICS_BIN_LOG_HDR *hdr,
+ 	uint16_t id, uint16_t len)
+ {
+@@ -2194,6 +2200,16 @@
+ 	for (i = 0; i < 6; i++)
+ 		record.count[i] = cpu_to_le32(atomic_read(&awdlRxCount[i]));
+ 	kalIcsWrite(ad->prGlueInfo, (char *)&record, sizeof(record));
++	{
++		struct {
++			struct ICS_BIN_LOG_HDR hdr;
++			__le32 count[7];
++		} early;
++		nicRxAwdlHeader(ad, &early.hdr, 0xa003, sizeof(early.count));
++		for (i = 0; i < 7; i++)
++			early.count[i] = cpu_to_le32(atomic_read(&awdlRxEarly[i]));
++		kalIcsWrite(ad->prGlueInfo, (char *)&early, sizeof(early));
++	}
+ }
+ #endif
+ 
+@@ -2498,9 +2514,17 @@
+ 	ASSERT(prAdapter);
+ 	ASSERT(prSwRfb);
+ 
++#if CFG_SUPPORT_ICS
++	if (ics_get_onoff(prAdapter->prGlueInfo))
++		atomic_inc(&awdlRxEarly[0]);
++#endif
+ 	nicRxFillRFB(prAdapter, prSwRfb);
+ 
+ 	if (!prSwRfb->pvHeader || !prSwRfb->pvPacket) {
++#if CFG_SUPPORT_ICS
++		if (ics_get_onoff(prAdapter->prGlueInfo))
++			atomic_inc(&awdlRxEarly[1]);
++#endif
+ 		RX_INC_CNT(&prAdapter->rRxCtrl, RX_NULL_PACKET_COUNT);
+ 		RX_INC_CNT(&prAdapter->rRxCtrl, RX_DROP_TOTAL_COUNT);
+ 		nicRxReturnRFB(prAdapter, prSwRfb);
+@@ -2511,6 +2535,10 @@
+ 	if (prSwRfb->u2HeaderLen < sizeof(struct WLAN_MAC_HEADER)
+ 		|| prSwRfb->u2PacketLen < prSwRfb->u2HeaderLen
+ 		|| prSwRfb->u2PacketLen > RX_GET_PACKET_MAX_SIZE(prAdapter)) {
++#if CFG_SUPPORT_ICS
++		if (ics_get_onoff(prAdapter->prGlueInfo))
++			atomic_inc(&awdlRxEarly[2]);
++#endif
+ 		DBGLOG(RX, WARN,
+ 			"Mgmt packet length check fail! length[H,P]:%u,%u\n",
+ 			prSwRfb->u2HeaderLen, prSwRfb->u2PacketLen);
+@@ -2519,6 +2547,24 @@
+ 		return;
+ 	}
+ 
++#if CFG_SUPPORT_ICS
++	if (ics_get_onoff(prAdapter->prGlueInfo) &&
++		prSwRfb->u2PacketLen >= 29) {
++		const uint8_t *frame = prSwRfb->pvHeader;
++		static const uint8_t oui[] = {0x7f, 0, 0x17, 0xf2, 8};
++		static const uint8_t bssid[] = {0, 0x25, 0, 0xff, 0x94, 0x73};
++
++		if (frame[0] == 0xd0 && frame[24] == 0x7f) {
++			atomic_inc(&awdlRxEarly[4]);
++			if (!kalMemCmp(frame + 24, oui, sizeof(oui))) {
++				atomic_inc(&awdlRxEarly[5]);
++				if (!kalMemCmp(frame + 16, bssid, sizeof(bssid)))
++					atomic_inc(&awdlRxEarly[6]);
++			}
++		}
++	}
++#endif
++
+ #if CFG_WIFI_SW_CIPHER_MISMATCH
+ 	prWlanHeader = (struct WLAN_MAC_HEADER *) prSwRfb->pvHeader;
+ #endif
+@@ -2526,6 +2572,10 @@
+ 
+ #if CFG_SUPPORT_802_11W
+ 	if (prSwRfb->fgIcvErr) {
++#if CFG_SUPPORT_ICS
++		if (ics_get_onoff(prAdapter->prGlueInfo))
++			atomic_inc(&awdlRxEarly[3]);
++#endif
+ 		if (prSwRfb->ucSecMode == CIPHER_SUITE_BIP ||
+ 		    prSwRfb->ucSecMode == CIPHER_SUITE_BIP_GMAC_256)
+ 			DBGLOG(RSN, INFO, "[MFP] RX with BIP ICV ERROR\n");
+--- a/nic/nic_uni_cmd_event.c
++++ b/nic/nic_uni_cmd_event.c
+@@ -1355,6 +1355,9 @@
+ 	tag->u2Tag = UNI_CMD_BAND_CONFIG_TAG_SET_RX_FILTER;
+ 	tag->u2Length = sizeof(*tag);
+ 	tag->u4RxPacketFilter = cmd->u4RxPacketFilter;
++	DBGLOG(INIT, INFO,
++		"AWDL RX filter request=0x%08x band=%u need_resp=%u\n",
++		tag->u4RxPacketFilter, uni_cmd->ucDbdcIdx, info->fgNeedResp);
+ 
+ 	LINK_INSERT_TAIL(&info->rUniCmdList, &entry->rLinkEntry);
+ 

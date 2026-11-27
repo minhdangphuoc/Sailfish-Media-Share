@@ -1,0 +1,50 @@
+--- a/os/linux/gl_cmd_validate.c
++++ b/os/linux/gl_cmd_validate.c
+@@ -966,6 +966,22 @@
+ 		.u4PolicySize = 0
+ 	},
+ 	{
++		.pcCmdStr  = CMD_GET_RX_AGG_POLICY,
++		.pfHandler = priv_driver_get_rx_agg_policy,
++		.argPolicy = VERIFY_EXACT_ARG_NUM,
++		.ucArgNum  = COMMON_CMD_SET_ARG_NUM(1),
++		.policy    = NULL,
++		.u4PolicySize = 0
++	},
++	{
++		.pcCmdStr  = CMD_SET_AMSDU_RX,
++		.pfHandler = priv_driver_set_amsdu_rx,
++		.argPolicy = VERIFY_EXACT_ARG_NUM,
++		.ucArgNum  = COMMON_CMD_SET_ARG_NUM(2),
++		.policy    = set_flag_policy,
++		.u4PolicySize = ARRAY_SIZE(set_flag_policy)
++	},
++	{
+ 		.pcCmdStr  = CMD_GET_CFG,
+ 		.pfHandler = priv_driver_get_cfg,
+ 		.argPolicy = VERIFY_EXACT_ARG_NUM,
+@@ -2262,22 +2278,8 @@
+ 		.policy    = set_flag_policy,
+ 		.u4PolicySize = ARRAY_SIZE(set_flag_policy)
+ 	},
+-	{
+-		.pcCmdStr  = CMD_GET_RX_AGG_POLICY,
+-		.pfHandler = priv_driver_get_rx_agg_policy,
+-		.argPolicy = VERIFY_EXACT_ARG_NUM,
+-		.ucArgNum  = COMMON_CMD_SET_ARG_NUM(1),
+-		.policy    = NULL,
+-		.u4PolicySize = 0
+-	},
+-	{
+-		.pcCmdStr  = CMD_SET_AMSDU_RX,
+-		.pfHandler = priv_driver_set_amsdu_rx,
+-		.argPolicy = VERIFY_EXACT_ARG_NUM,
+-		.ucArgNum  = COMMON_CMD_SET_ARG_NUM(2),
+-		.policy    = set_flag_policy,
+-		.u4PolicySize = ARRAY_SIZE(set_flag_policy)
+-	},
++
++
+ 	{
+ 		.pcCmdStr  = CMD_SET_AMPDU_TX,
+ 		.pfHandler = priv_driver_set_ampdu_tx,

@@ -1,0 +1,627 @@
+--- a/include/nic/nic_rx.h
++++ b/include/nic/nic_rx.h
+@@ -1956,6 +1956,9 @@
+ void nicRxAwdlSegNote(struct ADAPTER *ad, struct SW_RFB *rfb, uint32_t len);
+ void nicRxAwdlEvent(struct ADAPTER *ad, uint8_t ucEvent, uint8_t ucChannel,
+ 	uint8_t ucBand, uint16_t u2DwellMs);
++void nicRxAwdlEventReason(struct ADAPTER *ad, uint8_t ucEvent,
++	uint8_t ucChannel, uint8_t ucBand, uint16_t u2DwellMs,
++	uint8_t ucReason);
+ #endif
+ 
+ uint8_t nicRxGetRcpiValueFromRxv(
+--- a/nic/nic_rx.c
++++ b/nic/nic_rx.c
+@@ -2188,11 +2188,14 @@
+ 	hdr->u2Length = len;
+ }
+ 
+-/* 0xa005: add-on event, main thread only. [0] 1  [1] event  [2] channel
+- * [3] band  [4..5] le16 dwell ms  [6..7] 0  [8..15] le64 CLOCK_BOOTTIME ns.
++/* 0xa005: add-on event, main thread or awdl_lock context.
++ * [0] 1  [1] event  [2] channel  [3] band  [4..5] le16 dwell ms
++ * [6] reason (event 5 only; 0 for events 1..4)  [7] 0
++ * [8..15] le64 CLOCK_BOOTTIME ns.
+  */
+-void nicRxAwdlEvent(struct ADAPTER *ad, uint8_t ucEvent, uint8_t ucChannel,
+-	uint8_t ucBand, uint16_t u2DwellMs)
++void nicRxAwdlEventReason(struct ADAPTER *ad, uint8_t ucEvent,
++	uint8_t ucChannel, uint8_t ucBand, uint16_t u2DwellMs,
++	uint8_t ucReason)
+ {
+ 	struct {
+ 		struct ICS_BIN_LOG_HDR hdr;
+@@ -2200,7 +2203,7 @@
+ 	} rec;
+ 	uint64_t now = ktime_get_boottime_ns();
+ 
+-	if (!ics_get_onoff(ad->prGlueInfo))
++	if (!ad || !ad->prGlueInfo || !ics_get_onoff(ad->prGlueInfo))
+ 		return;
+ 	nicRxAwdlHeader(ad, &rec.hdr, 0xa005, sizeof(rec.body));
+ 	kalMemZero(rec.body, sizeof(rec.body));
+@@ -2209,11 +2212,18 @@
+ 	rec.body[2] = ucChannel;
+ 	rec.body[3] = ucBand;
+ 	WLAN_SET_FIELD_16(&rec.body[4], u2DwellMs);
++	rec.body[6] = ucEvent == 5 ? ucReason : 0;
+ 	WLAN_SET_FIELD_64(&rec.body[8], now);
+ 	kalIcsWrite(ad->prGlueInfo, (char *)&rec,
+ 		sizeof(rec.hdr) + sizeof(rec.body));
+ }
+ 
++void nicRxAwdlEvent(struct ADAPTER *ad, uint8_t ucEvent, uint8_t ucChannel,
++	uint8_t ucBand, uint16_t u2DwellMs)
++{
++	nicRxAwdlEventReason(ad, ucEvent, ucChannel, ucBand, u2DwellMs, 0);
++}
++
+ /* Observation only: never changes RFB flags, destination, or queue ownership. */
+ #define AWDL_DIAG_SAMPLES 32
+ static DEFINE_SPINLOCK(awdl_diag_lock);
+--- a/os/linux/gl_vendor.c
++++ b/os/linux/gl_vendor.c
+@@ -1287,6 +1287,10 @@
+ 	uint8_t ucOk;
+ };
+ 
++#define AWDL_RF_F_VISITS		BIT(2)
++#define AWDL_RF_VISIT_SETTLE_MS		100
++#define AWDL_RF_SKIP_MAX		10
++
+ struct AWDL_RF_SNAPSHOT {
+ 	struct CMD_MONITOR_SET_INFO mon;
+ 	uint8_t bss;
+@@ -1299,10 +1303,11 @@
+ 	struct GLUE_INFO *glue;
+ 	struct AWDL_RF_SNAPSHOT saved;
+ 	unsigned long expires;
+-	uint8_t lease, rx;
++	uint8_t lease, rx, skips;
+ 	bool active, failed;
+ 	uint8_t flags;	/* start byte 3; bit 0: legacy raw A-MSDU handling,
+-			 * bit 1: PN check observe-only (patch 0030) */
++			 * bit 1: PN check observe-only (patch 0030),
++			 * bit 2: permit off-channel visits (patch 0033) */
+ } awdl_rf;
+ 
+ static void awdl_watchdog(struct work_struct *work);
+@@ -1360,6 +1365,10 @@
+ #define AWDL_OC_DWELL_MAX_MS		250
+ #define AWDL_OC_HOME_MIN_MS		50
+ #define AWDL_OC_MARGIN_MS		150
++#define AWDL_OC_LATE_RETURN_MS		50
++#define AWDL_OC_DUTY_WINDOW_MS		1000
++#define AWDL_OC_DUTY_MAX_MS		300
++#define AWDL_OC_RING_SIZE		8
+ #define AWDL_OC_CANCEL_RETRY_MS		50
+ #define AWDL_OC_CANCEL_RETRIES		5
+ #define AWDL_OC_CANCEL_BACKOFF_MS	1000
+@@ -1369,6 +1378,15 @@
+ 	AWDL_OC_EV_ON_CHANNEL = 1,	/* granted, radio is there */
+ 	AWDL_OC_EV_RETURNED,		/* dwell over */
+ 	AWDL_OC_EV_CANCELLED,		/* user or watchdog */
++	AWDL_OC_EV_REQUESTED,		/* about to request AIS ROC */
++	AWDL_OC_EV_DISABLED,		/* visits disabled after anomaly */
++};
++enum {
++	AWDL_OC_TRIP_WATCHDOG = 1,
++	AWDL_OC_TRIP_CANCEL_FAIL = 2,
++	AWDL_OC_TRIP_LATE_RETURN = 3,
++	AWDL_OC_TRIP_SNAP_MISMATCH = 4,
++	AWDL_OC_TRIP_SKIP_CAP = 5,
+ };
+ 
+ struct AWDL_OC_REQ {
+@@ -1377,6 +1395,7 @@
+ 	uint8_t ucBssIndex;
+ 	uint8_t ucBand;
+ 	uint8_t ucChannel;
++	bool fgRfOwner;
+ };
+ 
+ static void awdl_offchan_watchdog(struct work_struct *work);
+@@ -1384,9 +1403,16 @@
+ /* taken by the main thread too: never held across a sleeping call */
+ static DEFINE_SPINLOCK(awdl_oc_lock);
+ static struct {
++	struct GLUE_INFO *glue;
+ 	uint64_t cookie;
++	unsigned long req_at;
+ 	unsigned long home_since;
+ 	unsigned long deadline;
++	struct {
++		unsigned long start;
++		uint16_t away_ms;
++		bool valid;
++	} ring[AWDL_OC_RING_SIZE];
+ 	uint32_t seq;
+ 	uint32_t visits;
+ 	uint32_t wd_returns;
+@@ -1398,8 +1424,148 @@
+ 	uint8_t bss_index;
+ 	uint8_t sta_index;
+ 	uint8_t cancel_fail;
++	uint8_t ring_pos;
++	uint8_t last_ring;
++	uint8_t trip_reason;
++	bool rf_owner;
++	bool rf_had_visit;
++	bool tripped;
+ } awdl_oc;
+ 
++static void awdl_oc_trip(struct ADAPTER *ad, uint8_t reason)
++{
++	unsigned long flags;
++	uint16_t dwell;
++	uint8_t ch, band;
++	bool emit = false;
++
++	spin_lock_irqsave(&awdl_oc_lock, flags);
++	if (!awdl_oc.tripped) {
++		awdl_oc.tripped = true;
++		awdl_oc.trip_reason = reason;
++		emit = true;
++	}
++	ch = awdl_oc.channel ? awdl_oc.channel : 44;
++	band = ch == 6 ? BAND_2G4 : BAND_5G;
++	dwell = awdl_oc.last_dwell_ms ? awdl_oc.last_dwell_ms :
++		AWDL_OC_DWELL_MIN_MS;
++	spin_unlock_irqrestore(&awdl_oc_lock, flags);
++	if (emit) {
++		DBGLOG(INIT, WARN,
++			"AWDL off-channel visits disabled reason=%u\n",
++			reason);
++#if CFG_SUPPORT_ICS
++		if (ad)
++			nicRxAwdlEventReason(ad, AWDL_OC_EV_DISABLED, ch, band,
++				dwell, reason);
++#endif
++	}
++}
++
++static void awdl_oc_rf_start_reset(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&awdl_oc_lock, flags);
++	awdl_oc.tripped = false;
++	awdl_oc.trip_reason = 0;
++	awdl_oc.rf_had_visit = false;
++	awdl_oc.ring_pos = 0;
++	awdl_oc.last_ring = 0;
++	kalMemZero(awdl_oc.ring, sizeof(awdl_oc.ring));
++	spin_unlock_irqrestore(&awdl_oc_lock, flags);
++}
++
++static void awdl_oc_rf_clear(void)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&awdl_oc_lock, flags);
++	awdl_oc.rf_owner = false;
++	awdl_oc.rf_had_visit = false;
++	spin_unlock_irqrestore(&awdl_oc_lock, flags);
++}
++
++static bool awdl_oc_rf_settling(void)
++{
++	unsigned long flags;
++	bool settling;
++
++	spin_lock_irqsave(&awdl_oc_lock, flags);
++	settling = awdl_oc.state != AWDL_OC_IDLE ||
++		(awdl_oc.rf_had_visit &&
++		jiffies_to_msecs(jiffies - awdl_oc.home_since) <
++		AWDL_RF_VISIT_SETTLE_MS);
++	spin_unlock_irqrestore(&awdl_oc_lock, flags);
++	return settling;
++}
++
++static bool awdl_oc_rf_had_visit(void)
++{
++	unsigned long flags;
++	bool had;
++
++	spin_lock_irqsave(&awdl_oc_lock, flags);
++	had = awdl_oc.rf_had_visit;
++	spin_unlock_irqrestore(&awdl_oc_lock, flags);
++	return had;
++}
++
++/* Lockawdl_oc_lock held. Records actual away duration when returning home. */
++static void awdl_oc_duty_finish_locked(unsigned long now)
++{
++	unsigned long elapsed;
++
++	if (!awdl_oc.rf_owner || !awdl_oc.ring[awdl_oc.last_ring].valid)
++		return;
++	elapsed = jiffies_to_msecs(now - awdl_oc.req_at);
++	if (elapsed < 1)
++		elapsed = 1;
++	if (elapsed > AWDL_OC_DUTY_WINDOW_MS)
++		elapsed = AWDL_OC_DUTY_WINDOW_MS;
++	awdl_oc.ring[awdl_oc.last_ring].away_ms = (uint16_t)elapsed;
++}
++
++/* awdl_oc_lock held. Enforces <= 300 ms away in the past 1000 ms for op6. */
++static bool awdl_oc_duty_ok_locked(unsigned long now, uint16_t dwell_ms)
++{
++	uint32_t sum = 0;
++	uint8_t i;
++
++	for (i = 0; i < AWDL_OC_RING_SIZE; i++) {
++		if (awdl_oc.ring[i].valid &&
++		    time_before(now, awdl_oc.ring[i].start +
++			msecs_to_jiffies(AWDL_OC_DUTY_WINDOW_MS)))
++			sum += awdl_oc.ring[i].away_ms;
++	}
++	return sum + dwell_ms <= AWDL_OC_DUTY_MAX_MS;
++}
++
++/* awdl_lock held. Checks whether op2 or op6 permits a visit for glue. */
++static bool awdl_oc_owner(struct GLUE_INFO *glue, uint8_t *bss, bool *rf_owner)
++{
++	unsigned long flags;
++	bool tripped;
++
++	if (awdl.active && awdl.glue == glue && awdl.offchan_ok) {
++		*bss = awdl.bss_index;
++		*rf_owner = false;
++		return true;
++	}
++	if (awdl_rf.active && !awdl_rf.failed && awdl_rf.glue == glue &&
++	    (awdl_rf.flags & AWDL_RF_F_VISITS)) {
++		spin_lock_irqsave(&awdl_oc_lock, flags);
++		tripped = awdl_oc.tripped;
++		spin_unlock_irqrestore(&awdl_oc_lock, flags);
++		if (tripped)
++			return false;
++		*bss = awdl_rf.saved.bss;
++		*rf_owner = true;
++		return true;
++	}
++	return false;
++}
++
+ /* Main thread. */
+ static void awdlOffchanRestoreTx(struct ADAPTER *ad, uint8_t bss_index,
+ 	uint8_t sta_index)
+@@ -1456,6 +1622,7 @@
+ 	} else if (ours) {
+ 		awdl_oc.state = AWDL_OC_IDLE;
+ 		awdl_oc.home_since = jiffies;
++		awdl_oc_duty_finish_locked(jiffies);
+ 	}
+ 	spin_unlock_irqrestore(&awdl_oc_lock, flags);
+ 	if (!glue || !glue->prAdapter)
+@@ -1469,6 +1636,18 @@
+ 	nicRxAwdlEvent(glue->prAdapter, ready ? AWDL_OC_EV_ON_CHANNEL :
+ 		AWDL_OC_EV_RETURNED, channel, band, dwell);
+ #endif
++	if (!ready) {
++		bool late = false;
++
++		spin_lock_irqsave(&awdl_oc_lock, flags);
++		if (awdl_oc.rf_owner &&
++		    jiffies_to_msecs(jiffies - awdl_oc.req_at) >
++		    (unsigned long)dwell + AWDL_OC_LATE_RETURN_MS)
++			late = true;
++		spin_unlock_irqrestore(&awdl_oc_lock, flags);
++		if (late)
++			awdl_oc_trip(glue->prAdapter, AWDL_OC_TRIP_LATE_RETURN);
++	}
+ 	return TRUE;
+ }
+ 
+@@ -1539,6 +1718,7 @@
+ 
+ 	spin_lock_irqsave(&awdl_oc_lock, flags);
+ 	awdl_oc.cookie = req->u8Cookie;
++	awdl_oc.req_at = jiffies;
+ 	awdl_oc.state = AWDL_OC_REQUESTED;
+ 	awdl_oc.channel = req->ucChannel;
+ 	awdl_oc.band = req->ucBand;
+@@ -1547,9 +1727,24 @@
+ 	awdl_oc.bss_index = req->ucBssIndex;
+ 	awdl_oc.sta_index = sta->ucIndex;
+ 	awdl_oc.cancel_fail = 0;
++	awdl_oc.rf_owner = req->fgRfOwner;
++	if (req->fgRfOwner) {
++		uint8_t idx = awdl_oc.ring_pos;
++
++		awdl_oc.ring[idx].start = jiffies;
++		awdl_oc.ring[idx].away_ms = req->u2DwellMs;
++		awdl_oc.ring[idx].valid = true;
++		awdl_oc.last_ring = idx;
++		awdl_oc.ring_pos = (idx + 1) % AWDL_OC_RING_SIZE;
++		awdl_oc.rf_had_visit = true;
++	}
+ 	awdl_oc.visits++;
+ 	spin_unlock_irqrestore(&awdl_oc_lock, flags);
+ 
++#if CFG_SUPPORT_ICS
++	nicRxAwdlEvent(ad, AWDL_OC_EV_REQUESTED, req->ucChannel, req->ucBand,
++		req->u2DwellMs);
++#endif
+ 	/* consumes msg; in NORMAL_TR it steps straight to the request */
+ 	aisFsmRunEventRemainOnChannel(ad, &msg->rMsgHdr);
+ 	if (ais->eCurrentState == AIS_STATE_REQ_REMAIN_ON_CHANNEL ||
+@@ -1622,6 +1817,7 @@
+ 	spin_lock_irqsave(&awdl_oc_lock, flags);
+ 	awdl_oc.state = AWDL_OC_IDLE;
+ 	awdl_oc.home_since = jiffies;
++	awdl_oc_duty_finish_locked(jiffies);
+ 	spin_unlock_irqrestore(&awdl_oc_lock, flags);
+ #if CFG_SUPPORT_ICS
+ 	nicRxAwdlEvent(ad, AWDL_OC_EV_CANCELLED, channel, band, dwell);
+@@ -1643,16 +1839,25 @@
+ /* awdl_lock held. Failed cancellation remains owned until return or teardown. */
+ static int awdl_offchan_cancel_locked(void)
+ {
++	struct GLUE_INFO *owner;
+ 	unsigned long flags;
+ 	uint32_t status, written = 0;
+ 	uint8_t failures;
++	bool rf_owner;
+ 
+ 	if (awdl_offchan_state() == AWDL_OC_IDLE)
+ 		return 0;
+-	status = awdl.glue ? kalIoctl(awdl.glue, wlanoidAwdlOffchanCancel,
++	spin_lock_irqsave(&awdl_oc_lock, flags);
++	owner = awdl_oc.glue ? awdl_oc.glue : awdl.glue;
++	rf_owner = awdl_oc.rf_owner;
++	spin_unlock_irqrestore(&awdl_oc_lock, flags);
++	status = owner ? kalIoctl(owner, wlanoidAwdlOffchanCancel,
+ 		NULL, 0, &written) : WLAN_STATUS_ADAPTER_NOT_READY;
+ 	if (status == WLAN_STATUS_SUCCESS && awdl_offchan_state() == AWDL_OC_IDLE)
+ 		return 0;
++	if (rf_owner)
++		awdl_oc_trip(owner ? owner->prAdapter : NULL,
++			AWDL_OC_TRIP_CANCEL_FAIL);
+ 	spin_lock_irqsave(&awdl_oc_lock, flags);
+ 	if (awdl_oc.cancel_fail < AWDL_OC_CANCEL_RETRIES)
+ 		awdl_oc.cancel_fail++;
+@@ -1666,22 +1871,29 @@
+ 
+ static void awdl_offchan_watchdog(struct work_struct *work)
+ {
++	struct GLUE_INFO *owner = NULL;
+ 	unsigned long flags, left = 0;
+-	bool away;
++	bool away, rf_owner = false;
+ 
+ 	mutex_lock(&awdl_lock);
+ 	spin_lock_irqsave(&awdl_oc_lock, flags);
+ 	away = awdl_oc.state != AWDL_OC_IDLE;
+ 	/* armed for an earlier visit: wait for this one's deadline */
+-	if (away && time_before(jiffies, awdl_oc.deadline))
++	if (away && time_before(jiffies, awdl_oc.deadline)) {
+ 		left = awdl_oc.deadline - jiffies;
+-	else if (away)
++	} else if (away) {
+ 		awdl_oc.wd_returns++;
++		rf_owner = awdl_oc.rf_owner;
++		owner = awdl_oc.glue ? awdl_oc.glue : awdl.glue;
++	}
+ 	spin_unlock_irqrestore(&awdl_oc_lock, flags);
+ 	if (left) {
+ 		schedule_delayed_work(&awdl_oc_wd, left);
+ 	} else if (away) {
+ 		DBGLOG(INIT, WARN, "AWDL off-channel watchdog return\n");
++		if (rf_owner)
++			awdl_oc_trip(owner ? owner->prAdapter : NULL,
++				AWDL_OC_TRIP_WATCHDOG);
+ 		awdl_offchan_cancel_locked();
+ 	}
+ 	mutex_unlock(&awdl_lock);
+@@ -1694,13 +1906,14 @@
+ 	struct AWDL_OC_REQ req;
+ 	unsigned long flags, home_ms;
+ 	uint32_t status, written = 0;
+-	bool busy, early;
++	uint8_t bss = 0;
++	bool busy, early, duty_exceeded = false, rf_owner = false;
+ 
+ 	if (channel != 6 && channel != 44 && channel != 149)
+ 		return -EINVAL;
+ 	if (dwell_ms < AWDL_OC_DWELL_MIN_MS || dwell_ms > AWDL_OC_DWELL_MAX_MS)
+ 		return -EINVAL;
+-	if (!awdl.active || awdl.glue != glue || !awdl.offchan_ok)
++	if (!awdl_oc_owner(glue, &bss, &rf_owner))
+ 		return -EPERM;
+ 
+ 	spin_lock_irqsave(&awdl_oc_lock, flags);
+@@ -1708,20 +1921,25 @@
+ 	home_ms = jiffies_to_msecs(jiffies - awdl_oc.home_since);
+ 	early = awdl_oc.visits && home_ms <
+ 		max_t(unsigned long, awdl_oc.last_dwell_ms, AWDL_OC_HOME_MIN_MS);
++	if (rf_owner && !awdl_oc_duty_ok_locked(jiffies, dwell_ms))
++		duty_exceeded = true;
+ 	req.u8Cookie = (AWDL_OC_COOKIE_PREFIX << 32) | ++awdl_oc.seq;
+-	if (!busy && !early)
++	if (!busy && !early && !duty_exceeded) {
++		awdl_oc.glue = glue;
+ 		awdl_oc.deadline = jiffies +
+ 			msecs_to_jiffies(dwell_ms + AWDL_OC_MARGIN_MS);
++	}
+ 	spin_unlock_irqrestore(&awdl_oc_lock, flags);
+ 	if (busy)
+ 		return -EBUSY;
+-	if (early)
++	if (early || duty_exceeded)
+ 		return -EAGAIN;
+ 
+ 	req.u2DwellMs = dwell_ms;
+-	req.ucBssIndex = awdl.bss_index;
++	req.ucBssIndex = bss;
+ 	req.ucBand = channel == 6 ? BAND_2G4 : BAND_5G;
+ 	req.ucChannel = channel;
++	req.fgRfOwner = rf_owner;
+ 	status = kalIoctl(glue, wlanoidAwdlOffchanStart, &req, sizeof(req),
+ 		&written);
+ 	switch (status) {
+@@ -1936,7 +2154,9 @@
+ 	if (awdl_rf.glue)
+ 		nicRxAwdlRawAmsduSet(awdl_rf.glue->prAdapter, 0);
+ #endif
++	awdl_oc_rf_clear();
+ 	awdl_rf.flags = 0;
++	awdl_rf.skips = 0;
+ 	awdl_rf.active = false;
+ 	awdl_rf.failed = false;
+ 	awdl_rf.lease = 0;
+@@ -2020,6 +2240,10 @@
+ 		ret = -EFAULT;
+ 		goto failed;
+ 	}
++	if (awdl_offchan_cancel_locked()) {
++		ret = -EIO;
++		goto failed;
++	}
+ 	snapshot = awdl_rf.saved;
+ 	status = kalIoctl(awdl_rf.glue, wlanoidAwdlRfDisable, &snapshot,
+ 		sizeof(snapshot), &written);
+@@ -2073,6 +2297,8 @@
+ 		awdl_rf.glue = glue;
+ 		awdl_rf.saved = snapshot;
+ 		awdl_rf.flags = flags;
++		awdl_rf.skips = 0;
++		awdl_oc_rf_start_reset();
+ #if CFG_SUPPORT_ICS
+ 		/* The handler only runs inside the epoch begun next. */
+ 		/* flags bit 0: handler off; bit 1: PN check observe-only */
+@@ -2108,16 +2334,41 @@
+ static void awdl_rf_watchdog(struct work_struct *work)
+ {
+ 	struct AWDL_RF_SNAPSHOT snapshot;
++	unsigned int next_ms = 1000;
++	int snap_err;
+ 
+ 	mutex_lock(&awdl_lock);
+ 	if (awdl_rf.active) {
+ 		if (awdl_rf.failed || time_after_eq(jiffies, awdl_rf.expires) ||
+-		    !awdl_has_reader(awdl_rf.glue) ||
+-		    awdl_rf_snapshot(awdl_rf.glue, awdl_rf.saved.bss, &snapshot) ||
+-		    kalMemCmp(&snapshot, &awdl_rf.saved, sizeof(snapshot)))
++		    !awdl_has_reader(awdl_rf.glue)) {
+ 			awdl_rf_stop_locked();
++		} else if ((awdl_rf.flags & AWDL_RF_F_VISITS) &&
++		    awdl_oc_rf_settling()) {
++			if (++awdl_rf.skips > AWDL_RF_SKIP_MAX) {
++				awdl_oc_trip(awdl_rf.glue ?
++					awdl_rf.glue->prAdapter : NULL,
++					AWDL_OC_TRIP_SKIP_CAP);
++				awdl_rf_stop_locked();
++			} else {
++				next_ms = AWDL_RF_VISIT_SETTLE_MS;
++			}
++		} else {
++			awdl_rf.skips = 0;
++			snap_err = awdl_rf_snapshot(awdl_rf.glue,
++				awdl_rf.saved.bss, &snapshot);
++			if (snap_err || kalMemCmp(&snapshot, &awdl_rf.saved,
++			    sizeof(snapshot))) {
++				if ((awdl_rf.flags & AWDL_RF_F_VISITS) &&
++				    awdl_oc_rf_had_visit())
++					awdl_oc_trip(awdl_rf.glue ?
++						awdl_rf.glue->prAdapter : NULL,
++						AWDL_OC_TRIP_SNAP_MISMATCH);
++				awdl_rf_stop_locked();
++			}
++		}
+ 		if (awdl_rf.active)
+-			schedule_delayed_work(&awdl_rf_wd, msecs_to_jiffies(1000));
++			schedule_delayed_work(&awdl_rf_wd,
++				msecs_to_jiffies(next_ms));
+ 	}
+ 	mutex_unlock(&awdl_lock);
+ }
+@@ -2280,10 +2531,15 @@
+ 		if (awdl.active)
+ 			awdl_session_clear_locked(AWDL_STOP_DRIVER_DOWN);
+ 		awdl.glue = NULL;
+-		spin_lock_irqsave(&awdl_oc_lock, flags);
+-		awdl_oc.state = AWDL_OC_IDLE;
+-		spin_unlock_irqrestore(&awdl_oc_lock, flags);
+ 	}
++	spin_lock_irqsave(&awdl_oc_lock, flags);
++	if (awdl_oc.glue == glue || rf_ours || !awdl.glue) {
++		if (awdl_oc.glue == glue)
++			awdl_oc.glue = NULL;
++		if (awdl_oc.glue == NULL && awdl.glue == NULL)
++			awdl_oc.state = AWDL_OC_IDLE;
++	}
++	spin_unlock_irqrestore(&awdl_oc_lock, flags);
+ 	mutex_unlock(&awdl_lock);
+ 	cancel_delayed_work_sync(&awdl_wd);
+ 	cancel_delayed_work_sync(&awdl_oc_wd);
+@@ -2491,6 +2747,10 @@
+ 	if ((u2Fc & (MASK_FC_TO_DS | MASK_FC_FROM_DS)) ==
+ 	    (MASK_FC_TO_DS | MASK_FC_FROM_DS))
+ 		return -EINVAL;
++	if ((u2Fc & MASK_FC_TYPE) == MAC_FRAME_TYPE_DATA &&
++	    (u2Fc & MASK_FC_SUBTYPE_QOS_DATA) &&
++	    len < WLAN_MAC_HEADER_QOS_LEN)
++		return -EINVAL;
+ 
+ 	prGlueInfo = wlanGetGlueInfoByWiphy(wiphy);
+ 	if (!prGlueInfo || prGlueInfo->u4ReadyFlag == 0) {
+@@ -2743,7 +3003,7 @@
+ 	mutex_lock(&awdl_lock);
+ 	if (dwell)
+ 		ret = awdl_offchan_start_locked(glue, data[0], dwell);
+-	else if (awdl.glue == glue)
++	else if (awdl.glue == glue || awdl_rf.glue == glue)
+ 		ret = awdl_offchan_cancel_locked();
+ 	else
+ 		ret = 0;
+@@ -2756,7 +3016,7 @@
+  * [3] rx_format  [4] band  [5] channel  [6] hw band  [7] last stop reason
+  * [8..11] le32 automatic stops since module load
+  * [12] visit state (0 home, 1 requested, 2 away)  [13] visit channel
+- * [14] off-channel permitted  [15] 0
++ * [14] off-channel permitted  [15] op6 visit status (bit0 allowed, bit1 tripped)
+  * [16..19] le32 visits  [20..23] le32 visits ended by the watchdog.
+  * Later versions append.
+  */
+@@ -2765,6 +3025,7 @@
+ 	struct sk_buff *skb;
+ 	uint8_t st[24] = { 2 };
+ 	unsigned long left = 0, flags;
++	bool rf_vis;
+ 
+ 	if (len != 0)
+ 		return -EINVAL;
+@@ -2783,9 +3044,13 @@
+ 	st[10] = (awdl.auto_stops >> 16) & 0xff;
+ 	st[11] = (awdl.auto_stops >> 24) & 0xff;
+ 	st[14] = awdl.offchan_ok;
++	rf_vis = awdl_rf.active && !awdl_rf.failed &&
++		(awdl_rf.flags & AWDL_RF_F_VISITS);
+ 	spin_lock_irqsave(&awdl_oc_lock, flags);
+ 	st[12] = awdl_oc.state;
+ 	st[13] = awdl_oc.channel;
++	st[15] = ((rf_vis && !awdl_oc.tripped) ? 1 : 0) |
++		(awdl_oc.tripped ? 2 : 0);
+ 	WLAN_SET_FIELD_32(&st[16], awdl_oc.visits);
+ 	WLAN_SET_FIELD_32(&st[20], awdl_oc.wd_returns);
+ 	spin_unlock_irqrestore(&awdl_oc_lock, flags);
+@@ -2865,10 +3130,15 @@
+  */
+ static bool awdl_rf_check(const uint8_t *data, int len)
+ {
+-	if (len != 4 || data[0] > 4 || data[3] > (data[0] == 1 ? 2 : 0))
++	if (len != 4 || data[0] > 4)
+ 		return false;
+-	if (data[0] == 1)
++	if (data[0] == 1) {
++		if ((data[3] & ~7) || (data[3] & 3) == 3)
++			return false;
+ 		return data[1] >= 1 && data[1] <= 60 && data[2] >= 1 && data[2] <= 2;
++	}
++	if (data[3])
++		return false;
+ 	/* 3: census-only epoch (lease seconds, no monitor); 4: stop it. */
+ 	if (data[0] == 3)
+ 		return data[1] >= 1 && data[1] <= 60 && !data[2];
