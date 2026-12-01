@@ -50,7 +50,8 @@ make %{?_smp_mflags}
 rm -rf %{buildroot}
 make -C build install DESTDIR=%{buildroot}
 # Optional privileged helper: packaged separately by mediashare-bluetooth.spec.
-rm -f %{buildroot}%{_bindir}/mediashare-btd
+rm -f %{buildroot}%{_bindir}/mediashare-btd %{buildroot}%{_libexecdir}/mediashare-btd/udhcpc-script
+rmdir --ignore-fail-on-non-empty %{buildroot}%{_libexecdir}/mediashare-btd 2>/dev/null || true
 
 # CLI test tool (no install rule in src/CMakeLists.txt)
 install -D -m 755 build/src/mediashare-cli %{buildroot}%{_bindir}/mediashare-cli

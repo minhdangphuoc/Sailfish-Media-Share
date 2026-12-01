@@ -38,14 +38,16 @@ Page {
     objectName: "sendPage"
     allowedOrientations: Orientation.All
 
-    SilicaListView {
-        id: listView
+    SilicaFlickable {
+        id: flickable
 
         anchors.fill: parent
-        model: page.types
+        contentHeight: column.height + Theme.paddingLarge
 
-        header: Column {
-            width: listView.width
+        Column {
+            id: column
+
+            width: flickable.width
 
             PageHeader {
                 //% "Send to %1"
@@ -126,47 +128,58 @@ Page {
                 //% "Choose what to send. Follow progress in notifications."
                 text: qsTrId("media_share-la-send_page_hint")
             }
-        }
 
-        delegate: ListItem {
-            id: item
+            // Borderless 2-column Silica icon grid for one-handed picking
+            Grid {
+                id: typeGrid
 
-            contentHeight: Theme.itemSizeLarge
-            enabled: page.peerPresent
-            opacity: enabled ? 1.0 : Theme.opacityLow
+                width: parent.width
+                columns: 2
 
-            onClicked: {
-                if (modelData.picker) {
-                    pageStack.push(modelData.picker, page.returnProperties())
-                } else {
-                    var properties = page.returnProperties()
-                    properties["peerId"] = page.peerId
-                    properties["peerName"] = page.peerName
-                    properties["transportId"] = page.transportId
-                    pageStack.push(Qt.resolvedUrl("SendTextDialog.qml"), properties)
+                Repeater {
+                    model: page.types
+
+                    BackgroundItem {
+                        id: tile
+
+                        width: typeGrid.width / 2
+                        height: Theme.itemSizeHuge
+                        enabled: page.peerPresent
+                        opacity: enabled ? 1.0 : Theme.opacityLow
+
+                        onClicked: {
+                            if (modelData.picker) {
+                                pageStack.push(modelData.picker, page.returnProperties())
+                            } else {
+                                var properties = page.returnProperties()
+                                properties["peerId"] = page.peerId
+                                properties["peerName"] = page.peerName
+                                properties["transportId"] = page.transportId
+                                pageStack.push(Qt.resolvedUrl("SendTextDialog.qml"), properties)
+                            }
+                        }
+
+                        Column {
+                            anchors.centerIn: parent
+                            width: parent.width - 2 * Theme.paddingMedium
+                            spacing: Theme.paddingSmall
+
+                            Icon {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                source: "image://theme/" + modelData.icon
+                                color: tile.highlighted ? Theme.highlightColor : Theme.primaryColor
+                            }
+
+                            Label {
+                                width: parent.width
+                                horizontalAlignment: Text.AlignHCenter
+                                color: tile.highlighted ? Theme.highlightColor : Theme.primaryColor
+                                truncationMode: TruncationMode.Fade
+                                text: modelData.name
+                            }
+                        }
+                    }
                 }
-            }
-
-            Icon {
-                id: typeIcon
-
-                x: Theme.horizontalPageMargin
-                anchors.verticalCenter: parent.verticalCenter
-                source: "image://theme/" + modelData.icon
-                color: item.highlighted ? Theme.highlightColor : Theme.primaryColor
-            }
-
-            Label {
-                anchors {
-                    left: typeIcon.right
-                    leftMargin: Theme.paddingLarge
-                    right: parent.right
-                    rightMargin: Theme.horizontalPageMargin
-                    verticalCenter: parent.verticalCenter
-                }
-                color: item.highlighted ? Theme.highlightColor : Theme.primaryColor
-                truncationMode: TruncationMode.Fade
-                text: modelData.name
             }
         }
 

@@ -63,9 +63,7 @@ Page {
 
             PageHeader {
                 title: page.protocol.name || page.protocolId
-                description: page.protocol.experimental
-                             //% "Experimental"
-                             ? qsTrId("media_share-la-experimental_cap") : ""
+                description: page.stateText()
             }
 
             ProtocolSwitch {
@@ -76,67 +74,7 @@ Page {
                 //: Switch that turns one protocol on or off
                 //% "Use for sharing"
                 text: qsTrId("media_share-sw-protocol_use")
-                description: page.stateText()
-            }
-
-            Label {
-                x: Theme.horizontalPageMargin
-                width: parent.width - 2 * Theme.horizontalPageMargin
-                height: implicitHeight + Theme.paddingMedium
-                visible: !!page.protocol.reasonText
-                wrapMode: Text.Wrap
-                color: page.protocolState === "unavailable" ? Theme.errorColor : Theme.secondaryHighlightColor
-                font.pixelSize: Theme.fontSizeSmall
-                text: page.protocol.reasonText || ""
-            }
-
-            Label {
-                x: Theme.horizontalPageMargin
-                width: parent.width - 2 * Theme.horizontalPageMargin
-                height: implicitHeight + Theme.paddingMedium
-                visible: page.protocolState === "degraded" && !page.protocol.reasonText
-                wrapMode: Text.Wrap
-                color: Theme.secondaryColor
-                font.pixelSize: Theme.fontSizeSmall
-                text: page.isAirDrop
-                      //% "Apple devices may not appear or respond."
-                      ? qsTrId("media_share-la-airdrop_limited_description")
-                      //% "Some features are unavailable on this device."
-                      : qsTrId("media_share-la-protocol_limited_description")
-            }
-
-            Label {
-                x: Theme.horizontalPageMargin
-                width: parent.width - 2 * Theme.horizontalPageMargin
-                height: implicitHeight + Theme.paddingMedium
-                visible: page.isAirDrop
-                wrapMode: Text.Wrap
-                color: Theme.secondaryColor
-                font.pixelSize: Theme.fontSizeSmall
-                //% "Keep Wi-Fi on. AirDrop can work with or without a Wi-Fi network. Transfers may fail, especially while connected to a network. Requires the optional AirDrop add-on."
-                text: qsTrId("media_share-la-airdrop_experimental_description")
-                      + "\n\n" + qsTrId("media_share-ph-no_devices_airdrop_hint")
-            }
-
-            SectionHeader {
-                //% "Capabilities"
-                text: qsTrId("media_share-se-capabilities")
-            }
-
-            DetailItem {
-                //% "Receive"
-                label: qsTrId("media_share-la-cap_receive")
-                value: page.protocol.canReceive
-                       //% "Yes"
-                       ? qsTrId("media_share-la-yes")
-                       //% "No"
-                       : qsTrId("media_share-la-no")
-            }
-
-            DetailItem {
-                //% "Send"
-                label: qsTrId("media_share-la-cap_send")
-                value: page.protocol.canSend ? qsTrId("media_share-la-yes") : qsTrId("media_share-la-no")
+                description: page.protocol.reasonText || (page.isAirDrop ? qsTrId("media_share-la-receive_app_desc") : "")
             }
 
             SectionHeader {

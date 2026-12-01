@@ -9,7 +9,7 @@ namespace MediaShare {
 static const QStringList Keys = { "deviceName", "receiveMode", "saveDir", "sortPictures",
                                   "pin", "firstRunDone" };
 static const QStringList BoolKeys = { "sortPictures", "firstRunDone" };
-static const QStringList Modes = { "off", "app", "10min", "always" };
+static const QStringList Modes = { "off", "app" };
 
 QString Settings::defaultDataDir()
 {
@@ -41,7 +41,10 @@ QVariant Settings::defaultFor(const QString &key) const
 
 QVariant Settings::value(const QString &key) const
 {
-    return m_ini.value(QStringLiteral("settings/") + key, defaultFor(key));
+    QVariant v = m_ini.value(QStringLiteral("settings/") + key, defaultFor(key));
+    if (key == QLatin1String("receiveMode") && !Modes.contains(v.toString()))
+        return QStringLiteral("app");
+    return v;
 }
 
 QVariantMap Settings::all() const

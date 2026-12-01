@@ -13,8 +13,11 @@ namespace QuickShare {
 
 // Reads the helper's Probe() JSON. Empty string when usable, otherwise a short reason.
 QString btConnectableReasonFromProbe(const QByteArray &json, int minApiVersion = 1);
+// True when Probe() JSON reports API >= 5 and non-disruptive p2p0 JoinWifi support.
+bool btP2pJoinFromProbe(const QByteArray &json);
 // Queries org.mediashare.Bluetooth1.Probe (cached for 5 s). Empty when usable at >= minApiVersion.
 QString btAddonUnavailableReason(int minApiVersion, const QString &missingMessage);
+bool btAddonSupportsP2pJoin();
 
 class BtConnectable : public QObject
 {

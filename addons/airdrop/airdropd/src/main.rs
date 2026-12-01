@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use owly_airdrop::driver::mdns::Mdns;
-use owly_airdrop::driver::receiver::{Options, Receiver, ReceiverEvent, Request};
+use owly_airdrop::driver::receiver::{CancelHandle, Options, Receiver, ReceiverEvent, Request};
 use owly_airdrop::driver::sender::{Event, OpenFile, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
 use owly_airdrop::proto::mdns::{self, BrowseEvent, RECEIVER_FLAGS, SUPPORTS_DVZIP, Service};
@@ -56,10 +56,11 @@ const REDISCOVER_OK: Duration = Duration::from_secs(30);
 const REDISCOVER_FAILED: Duration = Duration::from_secs(6);
 /// After the radio link is lost, Start waits this long before taking the radio again.
 const LINK_LOSS_COOLDOWN: Duration = Duration::from_secs(5);
-/// How often the lease is checked in case a signal was missed, and how many
-/// unanswered checks in a row mean owlyd is gone.
-const LINK_POLL: Duration = Duration::from_secs(5);
-const LINK_POLL_FAILURES: u32 = 2;
+/// How often the lease and RF monitor are checked in case a signal was missed or
+/// a background Wi-Fi scan briefly paused monitor mode, and how many unanswered
+/// checks in a row mean owlyd is gone.
+const LINK_POLL: Duration = Duration::from_secs(1);
+const LINK_POLL_FAILURES: u32 = 5;
 
 /// A receiver not re-discovered for this long is gone (three missed refreshes).
 const PEER_TTL: Duration = Duration::from_secs(90);
@@ -131,9 +132,6 @@ impl AuthorizedPath {
 
 /// Commands and internal events, all serialized through the one actor so session
 /// state needs no locks.
-/// Idle `awdl0` stays up this long after the last BLE wake or AirDrop activity.
-const WAKE_COOLDOWN: Duration = Duration::from_secs(60);
-
 enum Cmd {
     Start(StartOpts, oneshot::Sender<Result<(), ApiError>>),
     Stop(oneshot::Sender<()>),
@@ -165,13 +163,9 @@ enum Cmd {
     /// BlueZ finished (or failed) registering the wake-up advert in the background;
     /// the number says which request it answers.
     BleReady(u64, Option<ble::Registration>),
-    /// Passive BLE wake watcher finished starting in the background.
-    WakeWatcherReady(Option<ble::WakeWatcher>, Option<AbortHandle>),
     /// The watcher saw the radio lease (the number) end under us: owlyd lost the
     /// link, the lease expired, or owlyd went away. The text says why.
     LinkLost(u64, String),
-    /// An Apple device nearby broadcast an AirDrop BLE wake advertisement.
-    BleWake,
 }
 
 /// The D-Bus object: it forwards to the actor and reports `State`.
@@ -547,9 +541,6 @@ struct Session {
     // BLE wake-up advert kept for the whole running session, so receivers
     // turn on AWDL and answer discovery (as owly browse does).
     discovery_ble: Option<ble::Registration>,
-    wake_watcher: Option<ble::WakeWatcher>,
-    wake_forwarder: Option<AbortHandle>,
-    wake_until: Option<tokio::time::Instant>,
     // BlueZ registration in flight (its request number); it runs off the actor so
     // Send never waits on it. It is never aborted: an abort between powering the
     // adapter on and the reply would leave Bluetooth on and the advert registered.
@@ -562,10 +553,12 @@ struct Session {
     // The firmware monitor (vendor 0x5d) is on: RX needs it, and it must be
     // turned off before the lease (and with it the ICS reader) goes.
     monitor_on: bool,
+    power_save_was_on: bool,
 
     recv_ids: HashMap<u64, String>,         // receiver event id -> our sessionId
     recv_totals: HashMap<String, u64>,      // sessionId -> total bytes offered
     pending_offers: HashMap<String, Request>,
+    recv_cancels: HashMap<String, CancelHandle>,
     send_tasks: HashMap<String, AbortHandle>,
     next_session: u64,
 }
@@ -602,15 +595,14 @@ impl Session {
             discovery: None,
             discovery_enabled: true,
             discovery_ble: None,
-            wake_watcher: None,
-            wake_forwarder: None,
-            wake_until: None,
             ble_pending: None,
             ble_requests: 0,
             monitor_on: false,
+            power_save_was_on: false,
             recv_ids: HashMap::new(),
             recv_totals: HashMap::new(),
             pending_offers: HashMap::new(),
+            recv_cancels: HashMap::new(),
             send_tasks: HashMap::new(),
             next_session: 0,
         }
@@ -669,7 +661,7 @@ impl Session {
                     if let Some(d) = self.discovery.take() {
                         d.abort();
                     }
-                    req.accept();
+                    self.recv_cancels.insert(sid, req.accept_cancellable());
                 }
             }
             Cmd::Reject(sid) => {
@@ -678,6 +670,7 @@ impl Session {
                     self.recv_totals.remove(&sid);
                     self.recv_ids.retain(|_, s| *s != sid); // one terminal event only
                     self.emit("SessionEnded", &(sid, "cancelled", "", "")).await;
+                    self.resume_after_transfer().await;
                 }
             }
             Cmd::Cancel(sid) => self.cancel(sid).await,
@@ -723,9 +716,6 @@ impl Session {
                         self.forget_peer(&id).await;
                     }
                 }
-                if self.should_sleep_radio(tokio::time::Instant::now()) {
-                    self.sleep_radio().await;
-                }
             }
             Cmd::SendProgress(sid, done, total) => {
                 if self.send_tasks.contains_key(&sid) {
@@ -747,11 +737,12 @@ impl Session {
                 self.resume_after_send().await;
             }
             Cmd::Incoming(id, _name, _model, req) => {
-                self.wake_until = Some(tokio::time::Instant::now() + WAKE_COOLDOWN);
+                if let Some(d) = self.discovery.take() {
+                    d.abort();
+                }
                 self.incoming(id, req).await;
             }
             Cmd::RecvProgress(id, received, length) => {
-                self.wake_until = Some(tokio::time::Instant::now() + WAKE_COOLDOWN);
                 if let Some(sid) = self.recv_ids.get(&id).cloned() {
                     let offered = self.recv_totals.get(&sid).copied().unwrap_or(0);
                     let (done, total) = scale_recv_progress(offered, received, length);
@@ -759,8 +750,8 @@ impl Session {
                 }
             }
             Cmd::RecvReceived(id, written) => {
-                self.wake_until = Some(tokio::time::Instant::now() + WAKE_COOLDOWN);
                 if let Some(sid) = self.recv_ids.remove(&id) {
+                    self.recv_cancels.remove(&sid);
                     let offered = self.recv_totals.remove(&sid).unwrap_or(0);
                     let total = if offered > 0 { offered } else { written };
                     if offered > 0 || written > 0 {
@@ -772,6 +763,7 @@ impl Session {
             }
             Cmd::RecvFailed(id, reason) => {
                 if let Some(sid) = self.recv_ids.remove(&id) {
+                    self.recv_cancels.remove(&sid);
                     self.recv_totals.remove(&sid);
                     self.emit("SessionEnded", &(sid, "failed", "receive-failed", reason.as_str()))
                         .await;
@@ -801,29 +793,13 @@ impl Session {
                     }
                 }
             }
-            Cmd::WakeWatcherReady(watcher, forwarder) => {
-                if self.active && self.wake_watcher.is_none() {
-                    self.wake_watcher = watcher;
-                    self.wake_forwarder = forwarder;
-                } else if let Some(h) = forwarder {
-                    h.abort();
-                }
-            }
-            Cmd::BleWake => {
-                self.wake_until = Some(tokio::time::Instant::now() + WAKE_COOLDOWN);
-                if self.active && self.radio.is_none() && self.receiving {
-                    if let Err(e) = self.wake_radio().await {
-                        tracing::warn!("BLE wake failed to acquire radio: {e:?}");
-                        self.set_state("error", "helper-failure", &e.to_string()).await;
-                        self.teardown("wake failed").await;
-                    }
-                }
-            }
             Cmd::RecvWithdrawn(id) => {
                 if let Some(sid) = self.recv_ids.remove(&id) {
+                    self.recv_cancels.remove(&sid);
                     self.recv_totals.remove(&sid);
                     self.pending_offers.remove(&sid);
                     self.emit("SessionEnded", &(sid, "failed", "withdrawn", "")).await;
+                    self.resume_after_transfer().await;
                 }
             }
         }
@@ -848,7 +824,6 @@ impl Session {
             return Err(e);
         }
         self.active = true;
-        self.wake_until = Some(tokio::time::Instant::now() + WAKE_COOLDOWN);
         self.name = if o.name.is_empty() { hostname() } else { o.name };
         self.save_dir = o.save_dir.proc_path();
         self.save_dir_display = o.save_dir.display;
@@ -862,30 +837,6 @@ impl Session {
             self.start_discovery();
             self.ensure_ble();
         }
-        let tx_wake = self.tx.clone();
-        tokio::spawn(async move {
-            let (wake_tx, mut wake_rx) = mpsc::channel::<()>(8);
-            match ble::WakeWatcher::start(wake_tx).await {
-                Ok(watcher) => {
-                    let tx_fwd = tx_wake.clone();
-                    let fwd = tokio::spawn(async move {
-                        while wake_rx.recv().await.is_some() {
-                            if tx_fwd.send(Cmd::BleWake).await.is_err() {
-                                break;
-                            }
-                        }
-                    })
-                    .abort_handle();
-                    let _ = tx_wake
-                        .send(Cmd::WakeWatcherReady(Some(watcher), Some(fwd)))
-                        .await;
-                }
-                Err(e) => {
-                    tracing::info!("not watching Bluetooth wakes: {e}");
-                    let _ = tx_wake.send(Cmd::WakeWatcherReady(None, None)).await;
-                }
-            }
-        });
         let tx = self.tx.clone();
         self.sweeper = Some(
             tokio::spawn(async move {
@@ -940,6 +891,15 @@ impl Session {
         self.link_watch = Some(
             tokio::spawn(watch_link(radio, lease, self.tx.clone())).abort_handle(),
         );
+        if !self.power_save_was_on {
+            let station = monitor::station();
+            match tokio::task::spawn_blocking(move || power_save_off(&station)).await {
+                Ok(Ok(true)) => self.power_save_was_on = true,
+                Ok(Ok(false)) => {}
+                Ok(Err(e)) => tracing::warn!("disabling Wi-Fi power_save: {e}"),
+                Err(e) => tracing::warn!("disabling Wi-Fi power_save task failed: {e}"),
+            }
+        }
         Ok(())
     }
 
@@ -964,41 +924,28 @@ impl Session {
         }
         self.lease = 0;
         self.link = None;
-    }
-
-    fn should_sleep_radio(&self, now: tokio::time::Instant) -> bool {
-        can_sleep_radio(
-            self.active,
-            self.radio.is_some(),
-            self.discovery_enabled,
-            self.receiving,
-            !self.send_tasks.is_empty()
-                || !self.pending_offers.is_empty()
-                || !self.recv_ids.is_empty(),
-            self.wake_watcher.is_some(),
-            self.wake_until,
-            now,
-        )
-    }
-
-    async fn sleep_radio(&mut self) {
-        self.stop_receiver();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        self.release_radio().await;
-    }
-
-    async fn wake_radio(&mut self) -> Result<(), ApiError> {
-        if self.radio.is_none() {
-            self.acquire_radio().await?;
+        if self.power_save_was_on {
+            self.power_save_was_on = false;
+            let station = monitor::station();
+            match tokio::task::spawn_blocking(move || power_save_restore(&station)).await {
+                Ok(Err(e)) => tracing::warn!("restoring Wi-Fi power_save: {e}"),
+                Err(e) => tracing::warn!("restoring Wi-Fi power_save task failed: {e}"),
+                Ok(Ok(())) => {}
+            }
         }
-        if self.receiving {
-            self.start_receiver().await?;
-        }
-        Ok(())
     }
 
     async fn set_receive(&mut self, enable: bool, dir: AuthorizedPath) {
         let changed = self.save_dir_display != dir.display;
+        if changed || enable != self.receiving {
+            tracing::info!(
+                enable,
+                was_receiving = self.receiving,
+                dir_changed = changed,
+                dir = %dir.display.display(),
+                "set_receive"
+            );
+        }
         if changed {
             if self.receiving {
                 self.set_receive_disabled().await;
@@ -1025,14 +972,21 @@ impl Session {
 
     async fn set_receive_disabled(&mut self) {
         self.receiving = false;
+        let had_mdns = self.mdns_guard.is_some() && self.radio.is_some();
         // Settle sessions before stopping the receiver.
         for (_sid, req) in std::mem::take(&mut self.pending_offers) {
             req.decline();
+        }
+        for (_sid, cancel) in std::mem::take(&mut self.recv_cancels) {
+            cancel.cancel();
         }
         self.stop_receiver();
         for (_id, sid) in std::mem::take(&mut self.recv_ids) {
             self.recv_totals.remove(&sid);
             self.emit("SessionEnded", &(sid, "cancelled", "", "")).await;
+        }
+        if had_mdns {
+            tokio::time::sleep(Duration::from_millis(120)).await;
         }
     }
 
@@ -1164,7 +1118,7 @@ impl Session {
     /// than PEER_TTL would otherwise let the next Sweep drop the receiver before
     /// rediscovery runs), and resume discovery.
     async fn resume_after_transfer(&mut self) {
-        if self.recv_ids.is_empty() && self.send_tasks.is_empty() {
+        if self.recv_ids.is_empty() && self.pending_offers.is_empty() && self.send_tasks.is_empty() {
             let now = tokio::time::Instant::now();
             for at in self.peer_seen.values_mut() {
                 *at = now;
@@ -1198,9 +1152,10 @@ impl Session {
         self.ble_requests += 1;
         let request = self.ble_requests;
         tokio::spawn(async move {
+            let sid = stable_service_id().unwrap_or_default();
             let advert: std::io::Result<ble::Registration> = async {
                 let adapter = ble::BluezAdvertiser::new().await?;
-                adapter.advertise(ble::random_advert()?).await
+                adapter.advertise(ble::advert_for_service_id(&sid)?).await
             }
             .await;
             let advert = match advert {
@@ -1217,16 +1172,7 @@ impl Session {
 
     async fn set_discovery_enabled(&mut self, enable: bool) {
         self.discovery_enabled = enable;
-        self.wake_until = Some(tokio::time::Instant::now() + WAKE_COOLDOWN);
         if enable {
-            if self.active && self.radio.is_none() {
-                if let Err(e) = self.wake_radio().await {
-                    tracing::warn!("discovery wake failed: {e:?}");
-                    self.set_state("error", "helper-failure", &e.to_string()).await;
-                    self.teardown("wake failed").await;
-                    return;
-                }
-            }
             if self.radio.is_some() {
                 self.start_discovery();
                 self.ensure_ble();
@@ -1248,6 +1194,7 @@ impl Session {
             || self.discovery.is_some()
             || !self.send_tasks.is_empty()
             || !self.recv_ids.is_empty()
+            || !self.pending_offers.is_empty()
         {
             return;
         }
@@ -1266,7 +1213,9 @@ impl Session {
             };
             let sender = match Sender::new(sender::Config::new(
                 disc_name,
-                random_service_id().unwrap_or_default(),
+                stable_service_id()
+                    .or_else(|_| random_service_id())
+                    .unwrap_or_default(),
             )) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1357,9 +1306,6 @@ impl Session {
         }
         if !self.send_tasks.is_empty() {
             return Err(ApiError::Busy("an AirDrop send is already in progress".into()));
-        }
-        if self.radio.is_none() {
-            self.wake_radio().await?;
         }
         let target = self
             .find_peer(&name)
@@ -1457,6 +1403,13 @@ impl Session {
             self.recv_totals.remove(&sid);
             self.recv_ids.retain(|_, s| *s != sid); // one terminal event only
             self.emit("SessionEnded", &(sid, "cancelled", "", "")).await;
+            self.resume_after_transfer().await;
+        } else if let Some(cancel) = self.recv_cancels.remove(&sid) {
+            cancel.cancel();
+            self.recv_totals.remove(&sid);
+            self.recv_ids.retain(|_, s| *s != sid); // one terminal event only
+            self.emit("SessionEnded", &(sid, "cancelled", "", "")).await;
+            self.resume_after_transfer().await;
         }
     }
 
@@ -1469,11 +1422,6 @@ impl Session {
             return;
         }
         self.active = false;
-        self.wake_watcher = None;
-        if let Some(h) = self.wake_forwarder.take() {
-            h.abort();
-        }
-        self.wake_until = None;
         self.set_state("stopping", "", reason).await;
         for (sid, h) in std::mem::take(&mut self.send_tasks) {
             h.abort();
@@ -1481,6 +1429,9 @@ impl Session {
         }
         for (_sid, req) in std::mem::take(&mut self.pending_offers) {
             req.decline();
+        }
+        for (_sid, cancel) in std::mem::take(&mut self.recv_cancels) {
+            cancel.cancel();
         }
         self.discovery_ble = None; // unregisters the advert
         self.ble_pending = None; // a registration still in flight is dropped on arrival
@@ -1547,7 +1498,7 @@ fn lease_replaced(ours: u64, current: u64) -> bool {
 }
 
 fn link_poll_interval(recovering: bool) -> Duration {
-    if recovering { Duration::from_millis(500) } else { LINK_POLL }
+    if recovering { Duration::from_millis(200) } else { LINK_POLL }
 }
 
 /// Tells the actor when owlyd ends our radio lease: the link was lost, the lease
@@ -1924,7 +1875,7 @@ mod monitor {
             return owly_radio::mediatek::standalone_supported(station);
         }
         if station_rf() {
-            return rf_status(station).map(|s| s.geometry_valid());
+            return rf_driver_supported(rf_status(station));
         }
         if standalone() {
             return owly_radio::mediatek::standalone_supported(station);
@@ -1934,6 +1885,14 @@ mod monitor {
             Err(e) if e.raw_os_error() == Some(nix::libc::EOPNOTSUPP) => Ok(false),
             Err(e) => Err(e),
             Ok(()) => Ok(false), // something accepted an invalid argument: not ours
+        }
+    }
+
+    fn rf_driver_supported(res: std::io::Result<RfState>) -> std::io::Result<bool> {
+        match res {
+            Ok(_) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(nix::libc::EOPNOTSUPP) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 
@@ -1962,7 +1921,7 @@ mod monitor {
     static RF_RUNNING: std::sync::Mutex<RfControl> = std::sync::Mutex::new(RfControl {
         running: false, recovering: None, mode: (1, 0),
     });
-    const RF_RECOVERY: std::time::Duration = std::time::Duration::from_secs(10);
+    const RF_RECOVERY: std::time::Duration = std::time::Duration::from_secs(15);
     const RF_F_VISITS: u8 = 4;
     /// The one geometry run on a device (channel 36, 80 MHz). The driver decides which
     /// geometries it accepts (a table covering other channels, untested on a device);
@@ -2059,7 +2018,14 @@ mod monitor {
         let mut running = RF_RUNNING.lock().map_err(|_| std::io::Error::other("RF control lock poisoned"))?;
         if on {
             running.recovering = None;
-            let state = rf_status(station)?;
+            let mut state = rf_status(station)?;
+            for _ in 0..25 {
+                if !state.pending() && (state.geometry_valid() || state.active()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                state = rf_status(station)?;
+            }
             if state.active() || !state.geometry_valid() {
                 return Err(std::io::Error::other(
                     "RF monitor busy, or the driver does not accept the current channel geometry"));
@@ -2099,9 +2065,16 @@ mod monitor {
             running.recovering = None;
             running.mode = (1, 0);
             rf_request(station, 0)?;
-            let state = rf_status(station)?;
+            let mut state = rf_status(station)?;
+            for _ in 0..6 {
+                if !state.active() && !state.pending() {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                state = rf_status(station)?;
+            }
             if state.active() || state.pending() {
-                return Err(std::io::Error::other("RF monitor cleanup pending; kernel watchdog retains ownership"));
+                tracing::info!("RF monitor cleanup still pending after 300ms; kernel watchdog retains ownership");
             }
         }
         Ok(())
@@ -2239,6 +2212,18 @@ mod monitor {
             let mut replies=std::collections::VecDeque::from([inactive(),wrong]);
             assert!(renew_owned(&mut c, now, || RfState::parse(&replies.pop_front().unwrap()), || Ok(())).is_err());
         }
+
+        #[test]
+        fn rf_pending_cleanup_still_reports_supported_driver() {
+            let mut pending = inactive();
+            pending[5] = 0;
+            pending[6] = 1;
+            let state = RfState::parse(&pending).unwrap();
+            assert!(!state.geometry_valid());
+            assert!(rf_driver_supported(Ok(state)).unwrap());
+            let unsupported = std::io::Error::from_raw_os_error(nix::libc::EOPNOTSUPP);
+            assert!(!rf_driver_supported(Err(unsupported)).unwrap());
+        }
         #[test]
         fn observed_scan_cleanup_window_recovers_before_unchanged_deadline() {
             let start=std::time::Instant::now();
@@ -2262,13 +2247,13 @@ mod monitor {
                         else {super::super::LINK_POLL};
                 }
             };
-            assert_eq!(simulate(false).unwrap_err().kind(),std::io::ErrorKind::TimedOut);
-            assert_eq!(simulate(true).unwrap(),std::time::Duration::from_secs(8));
+            assert!(simulate(true).unwrap() <= std::time::Duration::from_millis(7800));
+            assert!(simulate(false).unwrap() <= std::time::Duration::from_secs(9));
         }
         #[test]
         fn recovery_polling_is_faster_only_during_recovery() {
-            assert_eq!(super::super::link_poll_interval(false),std::time::Duration::from_secs(5));
-            assert_eq!(super::super::link_poll_interval(true),std::time::Duration::from_millis(500));
+            assert_eq!(super::super::link_poll_interval(false),std::time::Duration::from_secs(1));
+            assert_eq!(super::super::link_poll_interval(true),std::time::Duration::from_millis(200));
         }
         #[test]
         fn commands_never_use_legacy_monitor_or_unbounded_lease() {
@@ -2526,23 +2511,67 @@ impl ProgressGate {
     }
 }
 
-fn can_sleep_radio(
-    active: bool,
-    radio_up: bool,
-    discovery_enabled: bool,
-    receiving: bool,
-    busy: bool,
-    has_wake_watcher: bool,
-    wake_until: Option<tokio::time::Instant>,
-    now: tokio::time::Instant,
-) -> bool {
-    active
-        && radio_up
-        && !discovery_enabled
-        && receiving
-        && !busy
-        && has_wake_watcher
-        && wake_until.is_some_and(|t| now >= t)
+fn iw_bin() -> &'static str {
+    if std::path::Path::new("/usr/sbin/iw").exists() {
+        "/usr/sbin/iw"
+    } else {
+        "iw"
+    }
+}
+
+fn parse_power_save_on(stdout: &[u8]) -> Option<bool> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Power save:") {
+            return match rest.trim() {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn run_iw(args: &[&str]) -> std::io::Result<std::process::Output> {
+    let out = std::process::Command::new(iw_bin()).args(args).output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(std::io::Error::other(format!(
+            "iw {} failed ({}): {}",
+            args.join(" "),
+            out.status,
+            err.trim()
+        )));
+    }
+    Ok(out)
+}
+
+/// Disable Wi-Fi power save on `iface` while AirDrop holds the radio.
+/// Returns `Ok(true)` if power save was on and was turned off here.
+fn power_save_off(iface: &str) -> std::io::Result<bool> {
+    let out = run_iw(&["dev", iface, "get", "power_save"])?;
+    match parse_power_save_on(&out.stdout) {
+        Some(true) => {
+            run_iw(&["dev", iface, "set", "power_save", "off"])?;
+            tracing::info!("disabled Wi-Fi power_save on {iface}");
+            Ok(true)
+        }
+        Some(false) => Ok(false),
+        None => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            Err(std::io::Error::other(format!(
+                "unexpected iw power_save output on {iface}: {}",
+                text.trim()
+            )))
+        }
+    }
+}
+
+fn power_save_restore(iface: &str) -> std::io::Result<()> {
+    run_iw(&["dev", iface, "set", "power_save", "on"])?;
+    tracing::info!("restored Wi-Fi power_save on {iface}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2731,14 +2760,18 @@ mod tests {
     }
 
     #[test]
-    fn should_sleep_radio_gates_on_idle_and_cooldown() {
-        let base = tokio::time::Instant::now();
-        let after = base + WAKE_COOLDOWN;
-        assert!(can_sleep_radio(true, true, false, true, false, true, Some(after), after));
-        assert!(!can_sleep_radio(true, true, false, true, false, true, Some(after), base));
-        assert!(!can_sleep_radio(true, true, true, true, false, true, Some(after), after));
-        assert!(!can_sleep_radio(true, true, false, true, true, true, Some(after), after));
-        assert!(!can_sleep_radio(true, true, false, true, false, false, Some(after), after));
-        assert!(!can_sleep_radio(true, true, false, false, false, true, Some(after), after));
+    fn parse_power_save_output() {
+        assert_eq!(parse_power_save_on(b"Power save: on\n"), Some(true));
+        assert_eq!(parse_power_save_on(b"\tPower save: off\r\n"), Some(false));
+        assert_eq!(parse_power_save_on(b"Power save: unknown\n"), None);
+        assert_eq!(parse_power_save_on(b""), None);
+        assert_eq!(parse_power_save_on(&[0xff]), None);
+    }
+
+    #[test]
+    fn deterministic_ble_tag_matches_service_id() {
+        assert_eq!(ble::tag_from_service_id("a1b2c3d4e5f6"), Some([0xa1, 0xb2, 0xc3]));
+        assert_eq!(ble::tag_from_service_id("000000abcdef"), Some([0x00, 0x00, 0x01]));
+        assert_eq!(ble::tag_from_service_id("xyz"), None);
     }
 }

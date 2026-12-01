@@ -5,6 +5,7 @@ if(Qt5DBus_FOUND)
     add_executable(mediashare-btd btd.cpp)
     target_link_libraries(mediashare-btd PRIVATE Qt5::Core Qt5::DBus)
     install(TARGETS mediashare-btd RUNTIME DESTINATION bin)
+    install(PROGRAMS p2p/udhcpc-script DESTINATION libexec/mediashare-btd)
 endif()
 
 # Own P2P-enabled wpa_supplicant for Wi-Fi Direct offers (hostap, BSD license; needs libnl-devel).

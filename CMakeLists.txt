@@ -6,6 +6,11 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+option(MEDIASHARE_DEV_LOGS "Enable verbose developer logging" ON)
+if(MEDIASHARE_DEV_LOGS)
+    add_definitions(-DMEDIASHARE_DEV_LOGS)
+endif()
+
 find_package(Qt5 REQUIRED COMPONENTS Core Network)
 find_package(Qt5 COMPONENTS Test)
 
@@ -29,7 +34,7 @@ if(NEMOTRANSFERENGINE_FOUND)
     add_subdirectory(share-plugin)
 endif()
 
-if(Qt5Test_FOUND)
+if(Qt5Test_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     enable_testing()
     add_subdirectory(tests)
 endif()

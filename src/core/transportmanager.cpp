@@ -1,6 +1,38 @@
 #include "transportmanager.h"
 
+#include <cstdio>
+
 namespace MediaShare {
+
+static bool tmDevLogEnabled()
+{
+#ifdef MEDIASHARE_DEV_LOGS
+    return true;
+#else
+    return qEnvironmentVariableIsSet("MEDIASHARE_DEV_LOG");
+#endif
+}
+
+static void tmLog(const QString &msg)
+{
+    if (!tmDevLogEnabled())
+        return;
+    printf("mediashare: %s\n", qPrintable(msg));
+    fflush(stdout);
+}
+
+static const char *protoStateLabel(TransportManager::ProtocolState st)
+{
+    switch (st) {
+    case TransportManager::Disabled:    return "disabled";
+    case TransportManager::Unavailable: return "unavailable";
+    case TransportManager::Starting:    return "starting";
+    case TransportManager::Running:     return "running";
+    case TransportManager::Degraded:    return "degraded";
+    case TransportManager::Stopping:    return "stopping";
+    }
+    return "unknown";
+}
 
 TransportManager::TransportManager(QObject *parent) : QObject(parent) {}
 
@@ -27,6 +59,7 @@ void TransportManager::addTransport(Transport *t)
         Entry &e = m_entries[id];
         if (e.state != Starting)
             return;
+        tmLog(QStringLiteral("protocol %1 start failed: %2").arg(id, reason));
         e.startError = reason;
         m_registry.removeTransport(id);
         setState(id, Unavailable);
@@ -88,6 +121,7 @@ void TransportManager::setProtocolEnabled(const QString &id, bool enabled)
 {
     if (!m_entries.contains(id) || m_entries[id].enabled == enabled)
         return;
+    tmLog(QStringLiteral("protocol %1 enabled=%2").arg(id, enabled ? QStringLiteral("true") : QStringLiteral("false")));
     m_entries[id].enabled = enabled;
     evaluate(id);
 }
@@ -108,7 +142,14 @@ void TransportManager::setState(const QString &id, ProtocolState state)
 {
     if (m_entries[id].state == state)
         return;
+    const ProtocolState prev = m_entries[id].state;
     m_entries[id].state = state;
+    const QString why = reason(id);
+    tmLog(why.isEmpty()
+              ? QStringLiteral("protocol %1 state: %2 -> %3")
+                    .arg(id, QLatin1String(protoStateLabel(prev)), QLatin1String(protoStateLabel(state)))
+              : QStringLiteral("protocol %1 state: %2 -> %3 (%4)")
+                    .arg(id, QLatin1String(protoStateLabel(prev)), QLatin1String(protoStateLabel(state)), why));
     emit protocolChanged(id);
 }
 

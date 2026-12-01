@@ -54,6 +54,7 @@ private:
     QDBusConnection m_connection;
     QString m_transferId;
     bool m_refreshPending = false;
+    bool m_uiActiveSent = false;
     bool m_sendPending = false;
     bool m_cancelRequested = false;
     bool m_cancelPending = false;

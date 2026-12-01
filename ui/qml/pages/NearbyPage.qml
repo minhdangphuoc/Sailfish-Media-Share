@@ -17,7 +17,6 @@ Page {
     property string sentPeerId
     // The page must close but the page stack was in a transition when the device was tapped
     property bool closePending
-    property bool hintDismissed
     // A transfer was reported in this session; keeps the Transfers entry visible for clients
     // that do not list recent transfers
     property bool transferSeen
@@ -34,9 +33,6 @@ Page {
                                                           activeTransfer.id !== undefined ? 1 : 0)
     readonly property int recentCount: Navigation.countOf(client.recentTransfers, transferSeen ? 1 : 0)
     readonly property bool transfersVisible: client.available && (activeCount > 0 || recentCount > 0)
-    // Shown only when the service knows the setting and reports that the hint was not dismissed
-    readonly property bool firstRunVisible: !sendMode && !hintDismissed && client.available
-                                            && client.settings.firstRunDone === false
     readonly property string emptyState: {
         if (starting) {
             return "starting"
@@ -80,15 +76,6 @@ Page {
         id: startTimer
 
         interval: 5000
-    }
-
-    Timer {
-        interval: 15000
-        repeat: true
-        running: page.receiveMode === "10min" && page.status === PageStatus.Active && Qt.application.active
-        triggeredOnStart: true
-
-        onTriggered: page.now = Date.now()
     }
 
     Connections {
@@ -149,90 +136,121 @@ Page {
                 }
             }
 
-            Label {
-                x: Theme.horizontalPageMargin
-                width: parent.width - 2 * Theme.horizontalPageMargin
-                height: implicitHeight + Theme.paddingMedium
-                visible: page.sendMode
-                wrapMode: Text.Wrap
-                color: Theme.highlightColor
-                font.pixelSize: Theme.fontSizeSmall
-                //% "Tap a device to send. Follow progress in notifications."
-                text: qsTrId("media_share-la-send_mode_hint")
-            }
+            Rectangle {
+                id: incomingBand
 
-            Column {
+                readonly property bool awaiting: !page.sendMode && client.available
+                                                 && page.activeTransfer.id !== undefined
+                                                 && String(page.activeTransfer.phase
+                                                           || page.activeTransfer.state || "") === "awaiting-user"
+
                 width: parent.width
-                visible: page.firstRunVisible
-                spacing: Theme.paddingMedium
+                height: awaiting ? incomingColumn.height + 2 * Theme.paddingMedium : 0
+                visible: awaiting
+                color: Theme.rgba(Theme.highlightBackgroundColor, Theme.highlightBackgroundOpacity)
 
-                Label {
+                Column {
+                    id: incomingColumn
+
+                    y: Theme.paddingMedium
                     x: Theme.horizontalPageMargin
                     width: parent.width - 2 * Theme.horizontalPageMargin
-                    wrapMode: Text.Wrap
-                    color: Theme.highlightColor
-                    font.pixelSize: Theme.fontSizeSmall
-                    //% "Tap a device to send files. To receive, accept the notification. Use Receive to choose when other devices can see you."
-                    text: qsTrId("media_share-la-first_run_hint")
-                }
+                    spacing: Theme.paddingSmall
 
-                Button {
-                    x: (parent.width - width) / 2
-                    //: Button that closes the first-use explanation for good
-                    //% "Got it"
-                    text: qsTrId("media_share-bu-first_run_dismiss")
+                    Label {
+                        width: parent.width
+                        color: Theme.highlightColor
+                        font.pixelSize: Theme.fontSizeSmall
+                        truncationMode: TruncationMode.Fade
+                        text: page.transfersText()
+                    }
 
-                    onClicked: page.dismissFirstRun()
-                }
+                    Label {
+                        width: parent.width
+                        visible: text !== ""
+                        color: Theme.secondaryColor
+                        font.pixelSize: Theme.fontSizeExtraSmall
+                        truncationMode: TruncationMode.Fade
+                        text: page.activeTransfer.summary || ""
+                    }
 
-                Item {
-                    width: 1
-                    height: Theme.paddingMedium
+                    Row {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        spacing: Theme.paddingLarge
+
+                        Button {
+                            preferredWidth: Theme.buttonWidthSmall
+                            //% "Decline"
+                            text: qsTrId("media_share-ac-decline")
+
+                            onClicked: client.reject(page.activeTransfer.id)
+                        }
+
+                        Button {
+                            preferredWidth: Theme.buttonWidthSmall
+                            //% "Accept"
+                            text: qsTrId("media_share-ac-accept")
+
+                            onClicked: client.accept(page.activeTransfer.id)
+                        }
+                    }
                 }
             }
 
             BackgroundItem {
                 id: transfersItem
 
+                readonly property bool showProgress: page.activeCount === 1
+                                                     && page.activeTransfer.id !== undefined
+                                                     && !incomingBand.awaiting
+                                                     && (page.activeTransfer.totalBytes || 0) > 0
+
                 width: parent.width
-                height: Theme.itemSizeMedium
-                visible: page.transfersVisible
+                height: transfersColumn.height + 2 * Theme.paddingMedium
+                visible: page.transfersVisible && (!incomingBand.awaiting || page.activeCount > 1)
 
                 onClicked: Navigation.openTransfers("")
 
-                Icon {
-                    id: transfersIcon
-
-                    x: Theme.horizontalPageMargin
-                    anchors.verticalCenter: parent.verticalCenter
-                    source: "image://theme/icon-m-transfer"
-                    color: transfersItem.highlighted ? Theme.highlightColor : Theme.primaryColor
+                Rectangle {
+                    anchors.fill: parent
+                    visible: page.activeCount > 0
+                    color: Theme.rgba(Theme.highlightBackgroundColor, Theme.highlightBackgroundOpacity * 0.6)
                 }
 
                 Column {
-                    anchors {
-                        left: transfersIcon.right
-                        leftMargin: Theme.paddingLarge
-                        right: transfersArrow.left
-                        rightMargin: Theme.paddingMedium
-                        verticalCenter: parent.verticalCenter
-                    }
+                    id: transfersColumn
+
+                    y: Theme.paddingMedium
+                    x: Theme.horizontalPageMargin
+                    width: parent.width - 2 * Theme.horizontalPageMargin - transfersArrow.width - Theme.paddingMedium
+                    spacing: Theme.paddingSmall / 2
 
                     Label {
                         width: parent.width
                         color: transfersItem.highlighted ? Theme.highlightColor : Theme.primaryColor
                         truncationMode: TruncationMode.Fade
-                        //: Entry on the Nearby page that opens the list of running and recent transfers
-                        //% "Transfers"
-                        text: qsTrId("media_share-la-transfers")
+                        text: page.transfersText()
                     }
 
                     Label {
                         width: parent.width
+                        visible: text !== ""
                         color: transfersItem.highlighted ? Theme.secondaryHighlightColor : Theme.secondaryColor
                         font.pixelSize: Theme.fontSizeExtraSmall
                         truncationMode: TruncationMode.Fade
-                        text: page.transfersText()
+                        text: page.activeCount === 1 && page.activeTransfer.id !== undefined
+                              ? (page.activeTransfer.summary || "")
+                              : qsTrId("media_share-la-transfers")
+                    }
+
+                    ProgressBar {
+                        width: parent.width
+                        visible: transfersItem.showProgress
+                        leftMargin: 0
+                        rightMargin: 0
+                        minimumValue: 0
+                        maximumValue: Math.max(1, page.activeTransfer.totalBytes || 1)
+                        value: page.activeTransfer.bytesDone || 0
                     }
                 }
 
@@ -245,7 +263,7 @@ Page {
                         verticalCenter: parent.verticalCenter
                     }
                     source: "image://theme/icon-m-right"
-                    color: transfersItem.highlighted ? Theme.highlightColor : Theme.primaryColor
+                    color: transfersItem.highlighted ? Theme.highlightColor : Theme.secondaryColor
                 }
             }
 
@@ -323,10 +341,10 @@ Page {
 
             MenuItem {
                 visible: !page.sendMode
-                //% "History"
-                text: qsTrId("media_share-me-history")
+                //% "Transfers"
+                text: qsTrId("media_share-la-transfers")
 
-                onClicked: pageStack.push(Qt.resolvedUrl("HistoryPage.qml"))
+                onClicked: Navigation.openTransfers("")
             }
 
             MenuItem {
@@ -350,11 +368,6 @@ Page {
     function refresh() {
         client.refreshPeers()
         searchTimer.restart()
-    }
-
-    function dismissFirstRun() {
-        hintDismissed = true
-        client.setSetting("firstRunDone", true)
     }
 
     function peerClicked(peerId, name, protocols, protocolsText, transportId) {
@@ -460,20 +473,7 @@ Page {
             //% "Not receiving: no protocol is running"
             return qsTrId("media_share-la-state_not_running")
         }
-        switch (receiveMode) {
-        case "10min":
-            var minutes = ReceiveMode.minutesLeft(client.settings.receiveUntil, now)
-            return minutes > 0
-                    //% "Visible for %n more minute(s)"
-                    ? qsTrId("media_share-la-state_minutes_left", minutes)
-                    //% "Visible for up to 10 minutes"
-                    : qsTrId("media_share-la-state_10min_limit")
-        case "always":
-            //% "Visible to everyone"
-            return qsTrId("media_share-la-state_always")
-        }
-        //% "Receiving while this app is open"
-        return qsTrId("media_share-la-state_app")
+        return client.settings.deviceName || qsTrId("media_share-la-state_app")
     }
 
     function transfersText() {
@@ -547,18 +547,6 @@ Page {
             hints.push(qsTrId("media_share-ph-not_running_hint"))
             break
         default:
-            //% "The other device must be ready to receive, with its sharing app open."
-            hints.push(qsTrId("media_share-ph-no_devices_ready_hint"))
-            //% "For LocalSend and Quick Share, use the same Wi-Fi network. Guest networks may block discovery."
-            hints.push(qsTrId("media_share-ph-no_devices_hint"))
-            var airdrop = client.protocol("airdrop")
-            if (airdrop.state === "running" || airdrop.state === "degraded") {
-                //% "On an Apple device, set AirDrop receiving to “Everyone for 10 minutes”."
-                hints.push(qsTrId("media_share-ph-no_devices_airdrop_hint"))
-            }
-            if (client.channelHint !== "") {
-                hints.push(client.channelHint)
-            }
             if (receiveMode === "off") {
                 //% "Other devices cannot see this device while receiving is off. Sending still works."
                 hints.push(qsTrId("media_share-ph-receive_off_hint"))

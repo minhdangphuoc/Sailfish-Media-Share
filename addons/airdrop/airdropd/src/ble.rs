@@ -8,17 +8,12 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use futures_util::StreamExt;
 use owly_airdrop::proto::ble::{APPLE_COMPANY_ID, Advert, INTERVAL_MS};
-use tokio::sync::mpsc;
-use tokio::task::AbortHandle;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 const MANAGER: &str = "org.bluez.LEAdvertisingManager1";
 const ADAPTER: &str = "org.bluez.Adapter1";
-const DEVICE: &str = "org.bluez.Device1";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
-const AIRDROP_TLV_TYPE: u8 = 0x05;
 
 pub struct BluezAdvertiser {
     conn: zbus::Connection,
@@ -244,165 +239,28 @@ pub fn random_advert() -> io::Result<Advert> {
     Ok(Advert::anonymous(tag))
 }
 
-/// Returns true if Apple Continuity manufacturer data contains an AirDrop wake TLV (type 0x05).
-pub fn has_airdrop_wake_tlv(data: &[u8]) -> bool {
-    let mut at = 0usize;
-    while let (Some(&tlv_type), Some(&tlv_len)) = (data.get(at), data.get(at + 1)) {
-        let len = usize::from(tlv_len);
-        let Some(next) = at.checked_add(2).and_then(|n| n.checked_add(len)) else {
-            break;
-        };
-        if len == 0 || next > data.len() {
-            break;
-        }
-        if tlv_type == AIRDROP_TLV_TYPE {
-            return true;
-        }
-        at = next;
+/// Derives a deterministic anonymous BLE advert tag from `service_id`, falling back
+/// to a random tag only when `service_id` lacks 6 hex digits.
+pub fn advert_for_service_id(service_id: &str) -> io::Result<Advert> {
+    if let Some(tag) = tag_from_service_id(service_id) {
+        return Ok(Advert::anonymous(tag));
     }
-    false
+    random_advert()
 }
 
-fn manufacturer_data_has_wake(props: &HashMap<String, OwnedValue>) -> bool {
-    let Some(val) = props.get("ManufacturerData") else {
-        return false;
-    };
-    let Ok(map) = <HashMap<u16, OwnedValue>>::try_from(val.clone()) else {
-        return false;
-    };
-    let Some(apple) = map.get(&APPLE_COMPANY_ID) else {
-        return false;
-    };
-    Vec::<u8>::try_from(apple.clone())
-        .map(|bytes| has_airdrop_wake_tlv(&bytes))
-        .unwrap_or(false)
-}
-
-/// Passively watches BlueZ for Apple AirDrop BLE wake advertisements while the
-/// adapter is already powered on. Dropping stops this client's discovery lease.
-pub struct WakeWatcher {
-    conn: zbus::Connection,
-    adapter: OwnedObjectPath,
-    task: AbortHandle,
-}
-
-impl WakeWatcher {
-    pub async fn start(on_wake: mpsc::Sender<()>) -> io::Result<Self> {
-        let conn = zbus::Connection::system().await.map_err(io::Error::other)?;
-        let adapter = find_le_adapter(&conn, true).await?;
-        let mut filter = HashMap::<&str, Value>::new();
-        filter.insert("Transport", Value::from("le"));
-        filter.insert("DuplicateData", Value::from(true));
-        let _ = conn
-            .call_method(
-                Some("org.bluez"),
-                adapter.as_str(),
-                Some(ADAPTER),
-                "SetDiscoveryFilter",
-                &(filter,),
-            )
-            .await;
-        conn.call_method(
-            Some("org.bluez"),
-            adapter.as_str(),
-            Some(ADAPTER),
-            "StartDiscovery",
-            &(),
-        )
-        .await
-        .map_err(io::Error::other)?;
-
-        let rule_props = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender("org.bluez")
-            .and_then(|b| b.interface(PROPERTIES))
-            .and_then(|b| b.member("PropertiesChanged"))
-            .map_err(io::Error::other)?
-            .build();
-        let rule_added = zbus::MatchRule::builder()
-            .msg_type(zbus::message::Type::Signal)
-            .sender("org.bluez")
-            .and_then(|b| b.interface("org.freedesktop.DBus.ObjectManager"))
-            .and_then(|b| b.member("InterfacesAdded"))
-            .map_err(io::Error::other)?
-            .build();
-
-        let mut props_stream = zbus::MessageStream::for_match_rule(rule_props, &conn, Some(64))
-            .await
-            .map_err(io::Error::other)?;
-        let mut added_stream = zbus::MessageStream::for_match_rule(rule_added, &conn, Some(64))
-            .await
-            .map_err(io::Error::other)?;
-
-        let task = tokio::spawn(async move {
-            loop {
-                let wake = tokio::select! {
-                    msg = props_stream.next() => {
-                        let Some(Ok(msg)) = msg else { break };
-                        let Ok((iface, changed, _invalidated)) =
-                            msg.body().deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                        else { continue };
-                        iface == DEVICE && manufacturer_data_has_wake(&changed)
-                    }
-                    msg = added_stream.next() => {
-                        let Some(Ok(msg)) = msg else { break };
-                        let Ok((_path, ifaces)) =
-                            msg.body().deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>)>()
-                        else { continue };
-                        ifaces.get(DEVICE).is_some_and(manufacturer_data_has_wake)
-                    }
-                };
-                if wake && on_wake.try_send(()).is_err() && on_wake.is_closed() {
-                    break;
-                }
-            }
-        })
-        .abort_handle();
-
-        Ok(WakeWatcher {
-            conn,
-            adapter,
-            task,
-        })
+pub(crate) fn tag_from_service_id(service_id: &str) -> Option<[u8; 3]> {
+    let hex: Vec<u8> = service_id
+        .bytes()
+        .filter(|b| b.is_ascii_hexdigit())
+        .take(6)
+        .collect();
+    if hex.len() < 6 {
+        return None;
     }
-}
-
-impl Drop for WakeWatcher {
-    fn drop(&mut self) {
-        self.task.abort();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let conn = self.conn.clone();
-            let adapter = self.adapter.clone();
-            runtime.spawn(async move {
-                let _ = conn
-                    .call_method(
-                        Some("org.bluez"),
-                        adapter.as_str(),
-                        Some(ADAPTER),
-                        "StopDiscovery",
-                        &(),
-                    )
-                    .await;
-            });
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn airdrop_wake_tlv_detected_and_malformed_ignored() {
-        let valid = Advert::anonymous([1, 2, 3]).manufacturer_data();
-        assert!(has_airdrop_wake_tlv(&valid));
-        // Bundled after another Continuity TLV (e.g. 0x10 Nearby Info).
-        let mut bundled = vec![0x10, 0x02, 0xaa, 0xbb];
-        bundled.extend_from_slice(&valid);
-        assert!(has_airdrop_wake_tlv(&bundled));
-        assert!(!has_airdrop_wake_tlv(&[0x10, 0x02, 0xaa, 0xbb]));
-        // Truncated or zero-length TLVs must not loop or panic.
-        assert!(!has_airdrop_wake_tlv(&[0x05, 0x00, 0x05, 0x12]));
-        assert!(!has_airdrop_wake_tlv(&[0x05, 0x12]));
-    }
+    let s = std::str::from_utf8(&hex).ok()?;
+    let b0 = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let b1 = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b2 = u8::from_str_radix(&s[4..6], 16).ok()?;
+    let tag = [b0, b1, b2];
+    Some(if tag == [0, 0, 0] { [0, 0, 1] } else { tag })
 }

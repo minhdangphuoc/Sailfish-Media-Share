@@ -37,9 +37,8 @@ ListItem {
         anchors {
             left: deviceIcon.right
             leftMargin: Theme.paddingLarge
-            right: parent.right
-            rightMargin: Theme.horizontalPageMargin
-                         + (root.busy ? busyIndicator.width + Theme.paddingMedium : 0)
+            right: rightIndicator.left
+            rightMargin: Theme.paddingMedium
             verticalCenter: parent.verticalCenter
         }
         spacing: Theme.paddingSmall / 2
@@ -52,36 +51,13 @@ ListItem {
             text: root.name
         }
 
-        Row {
+        Label {
             width: parent.width
-            spacing: Theme.paddingSmall
-            // Badges that do not fit are cut at the right edge instead of running under the indicator
-            clip: true
-
-            Repeater {
-                model: root.badges
-
-                Rectangle {
-                    width: badgeLabel.width + 2 * Theme.paddingSmall
-                    height: badgeLabel.height
-                    radius: Theme.paddingSmall / 2
-                    color: Theme.rgba(root.highlighted ? Theme.highlightColor : Theme.primaryColor,
-                                      Theme.opacityFaint)
-
-                    Label {
-                        id: badgeLabel
-
-                        x: Theme.paddingSmall
-                        color: root.highlighted ? Theme.secondaryHighlightColor : Theme.secondaryColor
-                        font.pixelSize: Theme.fontSizeTiny
-                        text: modelData.limited
-                              //: Protocol badge of a nearby device: the protocol works with limits. %1 = protocol name
-                              //% "%1 · limited"
-                              ? qsTrId("media_share-la-badge_limited").arg(modelData.name)
-                              : modelData.name
-                    }
-                }
-            }
+            visible: text !== ""
+            truncationMode: TruncationMode.Fade
+            color: root.highlighted ? Theme.secondaryHighlightColor : Theme.secondaryColor
+            font.pixelSize: Theme.fontSizeExtraSmall
+            text: root.protocolsLine()
         }
 
         Label {
@@ -96,16 +72,41 @@ ListItem {
         }
     }
 
-    BusyIndicator {
-        id: busyIndicator
+    Item {
+        id: rightIndicator
 
         anchors {
             right: parent.right
             rightMargin: Theme.horizontalPageMargin
             verticalCenter: parent.verticalCenter
         }
-        size: BusyIndicatorSize.Small
-        running: root.busy
+        width: root.busy ? busyIndicator.width : chevronIcon.width
+        height: root.busy ? busyIndicator.height : chevronIcon.height
+
+        BusyIndicator {
+            id: busyIndicator
+
+            anchors.centerIn: parent
+            size: BusyIndicatorSize.Small
+            running: root.busy
+        }
+
+        Icon {
+            id: chevronIcon
+
+            anchors.centerIn: parent
+            visible: !root.busy
+            source: "image://theme/icon-m-right"
+            color: root.highlighted ? Theme.highlightColor : Theme.secondaryColor
+        }
+    }
+
+    Separator {
+        anchors.bottom: parent.bottom
+        x: Theme.horizontalPageMargin
+        width: parent.width - 2 * Theme.horizontalPageMargin
+        color: Theme.primaryColor
+        horizontalAlignment: Qt.AlignHCenter
     }
 
     Component {
@@ -124,6 +125,22 @@ ListItem {
                 }
             }
         }
+    }
+
+    function protocolsLine() {
+        if (!badges || badges.length === 0) {
+            return ""
+        }
+        var parts = []
+        for (var i = 0; i < badges.length; ++i) {
+            var entry = badges[i]
+            parts.push(entry.limited
+                       //: Protocol badge of a nearby device: the protocol works with limits. %1 = protocol name
+                       //% "%1 · limited"
+                       ? qsTrId("media_share-la-badge_limited").arg(entry.name)
+                       : entry.name)
+        }
+        return parts.join(" · ")
     }
 
     function iconFor(type) {

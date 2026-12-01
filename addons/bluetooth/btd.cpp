@@ -100,7 +100,7 @@ const char ServiceName[] = "org.mediashare.Bluetooth";
 const char ObjectPath[] = "/org/mediashare/Bluetooth";
 const char BluezService[] = "org.bluez";
 const char AdapterIface[] = "org.bluez.Adapter1";
-const uint ApiVersion = 4;       // 4: frequency-directed JoinWifi
+const uint ApiVersion = 5;       // 5: non-disruptive p2p0 JoinWifi
 
 typedef QMap<QString, QVariantMap> InterfaceMap;
 typedef QMap<QDBusObjectPath, InterfaceMap> ManagedObjects;
@@ -335,6 +335,191 @@ QDBusMessage wpaCall(const QString &path, const char *iface, const QString &meth
     return reply;
 }
 
+QString stateDir() { return QFileInfo(wifiStatePath()).absolutePath(); }
+
+QString tool(const QString &name)
+{
+    return QStandardPaths::findExecutable(name, QStringList() << QStringLiteral("/usr/sbin") << QStringLiteral("/sbin")
+                                                              << QStringLiteral("/usr/bin") << QStringLiteral("/bin"));
+}
+
+// Runs a tool with an argument list (never a shell). True when it exits normally with code 0.
+bool run(const QString &name, const QStringList &args, QString *out = nullptr, int timeoutMs = 5000)
+{
+    const QString exe = name.startsWith(QLatin1Char('/')) ? name : tool(name);
+    if (exe.isEmpty()) {
+        if (out)
+            *out = name + QStringLiteral(" is not installed");
+        return false;
+    }
+    QProcess p;
+    p.setProcessChannelMode(QProcess::MergedChannels);
+    p.start(exe, args);
+    bool ok = p.waitForStarted(timeoutMs) && p.waitForFinished(timeoutMs);
+    if (!ok)
+        p.kill();
+    ok = ok && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+    if (out)
+        *out = QString::fromLocal8Bit(p.readAll()).trimmed();
+    return ok;
+}
+
+bool writeProtectedFile(const QString &path, const QByteArray &data)
+{
+    const QByteArray native = QFile::encodeName(path);
+    const int fd = ::open(native.constData(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+                          S_IRUSR | S_IWUSR);
+    if (fd < 0)
+        return false;
+    if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+        ::close(fd);
+        return false;
+    }
+    QFile file;
+    if (!file.open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
+        ::close(fd);
+        return false;
+    }
+    return file.write(data) == data.size() && file.flush();
+}
+
+bool pidIsOurs(qint64 pid, const char *marker = "udhcpd-p2p.conf")
+{
+    QFile f(QStringLiteral("/proc/%1/cmdline").arg(pid));
+    return pid > 1 && f.open(QIODevice::ReadOnly) && f.readAll().contains(marker);
+}
+
+void stopHelperProcess(QProcess *own, const QString &pidPath, const char *marker, int waitMs, qint64 knownPid = 0)
+{
+    if (own && own->state() != QProcess::NotRunning) {
+        own->terminate();
+        if (!own->waitForFinished(waitMs)) {
+            own->kill();
+            own->waitForFinished(1000);
+        }
+    }
+    qint64 pid = knownPid;
+    if (!pidIsOurs(pid, marker) && !pidPath.isEmpty()) {
+        QFile pf(pidPath);
+        pid = pf.open(QIODevice::ReadOnly) ? pf.readAll().trimmed().toLongLong() : 0;
+    }
+    if (pidIsOurs(pid, marker)) {
+        ::kill(pid_t(pid), SIGTERM);
+        const int steps = qMax(1, waitMs / 100);
+        for (int i = 0; i < steps && QFileInfo::exists(QStringLiteral("/proc/%1").arg(pid)); ++i)
+            QThread::msleep(100);
+        if (pidIsOurs(pid, marker))
+            ::kill(pid_t(pid), SIGKILL);
+    }
+}
+
+// The add-on's own P2P-enabled wpa_supplicant (hostap) and its client.
+const char P2pSupplicant[] = "/usr/libexec/mediashare-btd/wpa_supplicant";
+const char P2pCli[] = "/usr/libexec/mediashare-btd/wpa_cli";
+const char P2pDhcpScript[] = "/usr/libexec/mediashare-btd/udhcpc-script";
+const char P2pCtrlDir[] = "/run/mediashare-btd-p2p";
+const char P2pJoinCtrlDir[] = "/run/mediashare-btd-p2p-join";
+const char P2pDevice[] = "p2p0";            // the driver's spare P2P-client netdev
+const char P2pGroupPrefix[] = "p2p-p2p0-";  // wpa_supplicant names the group interface p2p-p2p0-<n>
+
+QString p2pJoinConfPath() { return stateDir() + QStringLiteral("/p2p-join-supplicant.conf"); }
+QString p2pJoinPidPath() { return stateDir() + QStringLiteral("/p2p-join-supplicant.pid"); }
+QString p2pJoinDhcpPidPath() { return stateDir() + QStringLiteral("/udhcpc-p2p-join.pid"); }
+
+// One control command to the own wpa_supplicant; returns its reply. Never log a reply: it may hold
+// the passphrase.
+QString p2pCtrl(const QString &ifname, const QStringList &cmd, const char *ctrlDir = P2pCtrlDir)
+{
+    QString out;
+    run(QLatin1String(P2pCli), QStringList() << QStringLiteral("-p") << QLatin1String(ctrlDir)
+                                             << QStringLiteral("-i") << ifname << cmd, &out);
+    return out;
+}
+
+// "key=value" lines of a wpa_cli reply.
+QMap<QString, QString> p2pFields(const QString &reply)
+{
+    QMap<QString, QString> m;
+    for (const QString &line : reply.split(QLatin1Char('\n'))) {
+        const int eq = line.indexOf(QLatin1Char('='));
+        if (eq > 0)
+            m.insert(line.left(eq), line.mid(eq + 1).trimmed());
+    }
+    return m;
+}
+
+// The interface type as iw prints it ("P2P-client", "managed", ...), empty when it does not exist.
+QString ifType(const QString &ifname)
+{
+    QString out;
+    if (!run(QStringLiteral("iw"), QStringList() << QStringLiteral("dev") << ifname << QStringLiteral("info"), &out))
+        return QString();
+    return QRegularExpression(QStringLiteral("\\btype (\\S+)")).match(out).captured(1);
+}
+
+void restoreP2pDeviceType()
+{
+    QString out;
+    const QString dev = QLatin1String(P2pDevice);
+    const QString type = ifType(dev);
+    if (!type.isEmpty() && type != QLatin1String("P2P-client")) {
+        wlog(QStringLiteral("restoring %1 type (was %2)").arg(dev, type));
+        run(QStringLiteral("ifconfig"), QStringList() << dev << QStringLiteral("down"), &out);
+        run(QStringLiteral("iw"), QStringList() << QStringLiteral("dev") << dev << QStringLiteral("set")
+                                                << QStringLiteral("type") << QStringLiteral("__p2pcl"), &out);
+    }
+}
+
+bool p2pAvailable()
+{
+    return QFileInfo(QLatin1String(P2pSupplicant)).isExecutable() && QFileInfo(QLatin1String(P2pCli)).isExecutable()
+           && ifType(QLatin1String(P2pDevice)) == QLatin1String("P2P-client");
+}
+
+bool p2pJoinSupported()
+{
+    return QFileInfo(QLatin1String(P2pSupplicant)).isExecutable()
+           && QFileInfo(QLatin1String(P2pCli)).isExecutable()
+           && QFileInfo(QLatin1String(P2pDhcpScript)).isExecutable()
+           && !tool(QStringLiteral("udhcpc")).isEmpty()
+           && !tool(QStringLiteral("ifconfig")).isEmpty()
+           && !tool(QStringLiteral("ip")).isEmpty()
+           && !tool(QStringLiteral("iw")).isEmpty()
+           && QFileInfo::exists(QStringLiteral("/sys/class/net/%1").arg(QLatin1String(P2pDevice)));
+}
+
+bool p2pJoinAvailable()
+{
+    if (!p2pJoinSupported())
+        return false;
+    QFile phyFile(QStringLiteral("/sys/class/net/wlan0/phy80211/name"));
+    const QString phy = phyFile.open(QIODevice::ReadOnly) ? QString::fromLatin1(phyFile.readAll()).trimmed() : QString();
+    return QRegularExpression(QStringLiteral("^phy[0-9]+$")).match(phy).hasMatch()
+           && ifType(QLatin1String(P2pDevice)) == QLatin1String("P2P-client");
+}
+
+bool p2pJoinLeftover()
+{
+    return QFileInfo::exists(p2pJoinPidPath()) || QFileInfo::exists(p2pJoinConfPath())
+           || QFileInfo::exists(p2pJoinDhcpPidPath()) || QDir(QLatin1String(P2pJoinCtrlDir)).exists();
+}
+
+void teardownP2pJoin(QProcess *ownDhcp, QProcess *ownSupp)
+{
+    stopHelperProcess(ownDhcp, p2pJoinDhcpPidPath(), "udhcpc-p2p-join.pid", 2000);
+    stopHelperProcess(ownSupp, p2pJoinPidPath(), "p2p-join-supplicant.conf", 3000);
+    QString out;
+    run(QStringLiteral("ip"), QStringList() << QStringLiteral("addr") << QStringLiteral("flush")
+                                            << QStringLiteral("dev") << QLatin1String(P2pDevice), &out);
+    run(QStringLiteral("ifconfig"), QStringList() << QLatin1String(P2pDevice) << QStringLiteral("down"), &out);
+    restoreP2pDeviceType();
+    QDir(QLatin1String(P2pJoinCtrlDir)).removeRecursively();
+    QFile::remove(p2pJoinConfPath());
+    QFile::remove(p2pJoinPidPath());
+    QFile::remove(p2pJoinDhcpPidPath());
+    QFile::remove(wifiStatePath());
+}
+
 // One Wi-Fi join at a time, driven by the event loop. finished() is emitted once per start().
 class WifiLease : public QObject
 {
@@ -350,6 +535,8 @@ public:
         });
         m_scanTimer.setSingleShot(true);
         connect(&m_scanTimer, &QTimer::timeout, this, [this] { scanEnded(true); });
+        connect(&m_dhcp, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
+                this, &WifiLease::onDhcpFinished);
     }
 
     ~WifiLease() override { stopScanning(); }
@@ -360,8 +547,13 @@ public:
     {
         ++m_gen;
         stopScanning();
+        if (p2pJoinLeftover())
+            teardownP2pJoin(&m_dhcp, &m_supp);
         m_busy = true;
         m_joining = true;
+        m_p2pJoin = false;
+        m_widenedScan = false;
+        m_dhcpStarted = false;
         m_ssid = ssid;
         m_pass = pass;
         m_service.clear();
@@ -388,6 +580,35 @@ public:
         }
         m_total.start(JoinTotalMs);
 
+        if (p2pJoinAvailable()) {
+            m_p2pJoin = true;
+            m_ifname = QLatin1String(P2pDevice);
+            m_previous.clear();
+            saveToDisk();
+            QDir(QLatin1String(P2pJoinCtrlDir)).removeRecursively();
+            if (!writeP2pJoinConf(m_freq)) {
+                finish(false, QStringLiteral("cannot write the Wi-Fi join configuration"));
+                return;
+            }
+            m_supp.setProcessChannelMode(QProcess::ForwardedChannels);
+            m_supp.start(QLatin1String(P2pSupplicant),
+                         QStringList() << QStringLiteral("-i") << QLatin1String(P2pDevice)
+                                       << QStringLiteral("-D") << QStringLiteral("nl80211")
+                                       << QStringLiteral("-c") << p2pJoinConfPath()
+                                       << QStringLiteral("-P") << p2pJoinPidPath());
+            if (!m_supp.waitForStarted(3000)) {
+                finish(false, QStringLiteral("p2p0 wpa_supplicant did not start"));
+                return;
+            }
+            wlog(QStringLiteral("p2p0 wpa_supplicant started on %1").arg(QLatin1String(P2pDevice)));
+            m_poll.start();
+            return;
+        }
+        if (!m_previous.isEmpty()) {
+            finish(false, QStringLiteral("cannot join Wi-Fi without p2p0 while connected to a Wi-Fi network"));
+            return;
+        }
+
         const QString ifname = m_previous.isEmpty() ? QStringLiteral("wlan0") : serviceIfname(m_previous);
         const QDBusMessage gi = wpaCall(QLatin1String(WpaPath), WpaIface, QStringLiteral("GetInterface"),
                                         QVariantList() << ifname);
@@ -408,7 +629,7 @@ public:
         scanStep();
     }
 
-    // Ends the lease: forgets the joined network and goes back to the previous one.
+    // Ends the lease: forgets the joined network and goes back to the previous one (or tears down p2p0).
     void leave(bool loopRunning = true)
     {
         const bool wasJoining = m_joining;
@@ -417,17 +638,28 @@ public:
         m_poll.stop();
         m_total.stop();
         m_joining = false;
-        if (!m_busy)
+        m_dhcpStarted = false;
+        if (!m_busy) {
+            if (p2pJoinLeftover())
+                teardownP2pJoin(&m_dhcp, &m_supp);
             return;
+        }
         wlog(QStringLiteral("leave %1").arg(m_ssid));
         const QString previous = m_previous, joined = m_service, ifname = m_ifname, powerSave = m_powerSave;
+        const bool p2pJoin = m_p2pJoin;
+        m_p2pJoin = false;
         m_busy = false;
         m_service.clear();
         m_previous.clear();
         m_ifname.clear();
         m_powerSave.clear();
-        undoJoin(previous, joined, loopRunning, ifname, powerSave);
-        QFile::remove(wifiStatePath());
+        if (p2pJoin || p2pJoinLeftover()) {
+            powerSaveRestore(ifname, powerSave);
+            teardownP2pJoin(&m_dhcp, &m_supp);
+        } else {
+            undoJoin(previous, joined, loopRunning, ifname, powerSave);
+            QFile::remove(wifiStatePath());
+        }
         if (wasJoining)
             emit finished(false, QStringLiteral("join cancelled"));
     }
@@ -436,17 +668,28 @@ public:
     static void repairFromDisk()
     {
         QFile f(wifiStatePath());
-        if (!f.open(QIODevice::ReadOnly))
+        if (!f.open(QIODevice::ReadOnly)) {
+            if (p2pJoinLeftover()) {
+                wlog(QStringLiteral("repairing p2p0 join state left by an earlier run"));
+                teardownP2pJoin(nullptr, nullptr);
+            }
             return;
+        }
         QTextStream in(&f);
         const QString previous = in.readLine();
         const QString joined = in.readLine();
         const QString ifname = in.readLine();
         const QString powerSave = in.readLine();
+        const bool p2pJoin = in.readLine().toInt() != 0;
         f.close();
         wlog(QStringLiteral("repairing Wi-Fi state left by an earlier run"));
-        undoJoin(previous, joined, false, ifname, powerSave);
-        QFile::remove(wifiStatePath());
+        if (p2pJoin || p2pJoinLeftover()) {
+            powerSaveRestore(ifname, powerSave);
+            teardownP2pJoin(nullptr, nullptr);
+        } else {
+            undoJoin(previous, joined, false, ifname, powerSave);
+            QFile::remove(wifiStatePath());
+        }
     }
 
 signals:
@@ -701,8 +944,105 @@ private:
         m_poll.start();
     }
 
+    bool writeP2pJoinConf(uint freq) const
+    {
+        QString conf = QStringLiteral("ctrl_interface=%1\np2p_disabled=1\nnetwork={\n"
+                                      "    ssid=%2\n    scan_ssid=1\n")
+                           .arg(QLatin1String(P2pJoinCtrlDir), QString::fromLatin1(m_ssidBytes.toHex()));
+        if (m_pass.isEmpty()) {
+            conf += QStringLiteral("    key_mgmt=NONE\n");
+        } else {
+            conf += QStringLiteral("    key_mgmt=WPA-PSK\n    psk=%1\n")
+                        .arg(WifiScanPlan::wpaPskHex(m_ssid, m_pass));
+        }
+        if (freq > 0)
+            conf += QStringLiteral("    scan_freq=%1\n").arg(freq);
+        conf += QStringLiteral("}\n");
+        return writeProtectedFile(p2pJoinConfPath(), conf.toUtf8());
+    }
+
+    void pollP2pJoin()
+    {
+        if (!m_joining || m_dhcpStarted)
+            return;
+        if (m_supp.state() != QProcess::Running) {
+            finish(false, QStringLiteral("%1 wpa_supplicant exited").arg(QLatin1String(P2pDevice)));
+            return;
+        }
+        const QMap<QString, QString> st = p2pFields(
+            p2pCtrl(QLatin1String(P2pDevice), QStringList() << QStringLiteral("status"), P2pJoinCtrlDir));
+        if (st.value(QStringLiteral("wpa_state")) == QLatin1String("COMPLETED")) {
+            m_poll.stop();
+            wlog(QStringLiteral("%1 associated to %2 (%3 MHz) in %4 ms")
+                     .arg(QLatin1String(P2pDevice), m_ssid, st.value(QStringLiteral("freq"))).arg(m_clock.elapsed()));
+            m_powerSave = powerSaveOff(QLatin1String(P2pDevice));
+            if (!m_powerSave.isEmpty())
+                saveToDisk();
+            startP2pDhcp();
+            return;
+        }
+        if (m_freq > 0 && !m_widenedScan && m_clock.elapsed() >= 5000) {
+            m_widenedScan = true;
+            wlog(QStringLiteral("%1 not associated on %2 MHz after 5 s, scanning all channels")
+                     .arg(QLatin1String(P2pDevice)).arg(m_freq));
+            if (writeP2pJoinConf(0)) {
+                p2pCtrl(QLatin1String(P2pDevice), QStringList() << QStringLiteral("reconfigure"), P2pJoinCtrlDir);
+                p2pCtrl(QLatin1String(P2pDevice), QStringList() << QStringLiteral("scan"), P2pJoinCtrlDir);
+            }
+        }
+    }
+
+    void startP2pDhcp()
+    {
+        const QString udhcpc = tool(QStringLiteral("udhcpc"));
+        if (udhcpc.isEmpty()) {
+            finish(false, QStringLiteral("udhcpc is not installed"));
+            return;
+        }
+        m_dhcpStarted = true;
+        m_dhcp.setProcessChannelMode(QProcess::MergedChannels);
+        m_dhcp.start(udhcpc, QStringList() << QStringLiteral("-i") << QLatin1String(P2pDevice)
+                                          << QStringLiteral("-n") << QStringLiteral("-q") << QStringLiteral("-f")
+                                          << QStringLiteral("-t") << QStringLiteral("6")
+                                          << QStringLiteral("-T") << QStringLiteral("2")
+                                          << QStringLiteral("-A") << QStringLiteral("1")
+                                          << QStringLiteral("-p") << p2pJoinDhcpPidPath()
+                                          << QStringLiteral("-s") << QLatin1String(P2pDhcpScript));
+        if (!m_dhcp.waitForStarted(3000)) {
+            m_dhcpStarted = false;
+            finish(false, QStringLiteral("udhcpc did not start on %1").arg(QLatin1String(P2pDevice)));
+        }
+    }
+
+    void onDhcpFinished(int exitCode, QProcess::ExitStatus exitStatus)
+    {
+        if (!m_p2pJoin || !m_joining || !m_dhcpStarted)
+            return;
+        m_dhcpStarted = false;
+        const QString dhcpOut = QString::fromLocal8Bit(m_dhcp.readAll()).trimmed();
+        QString addrOut;
+        const bool ok = exitStatus == QProcess::NormalExit && exitCode == 0
+                        && run(QStringLiteral("ip"), QStringList() << QStringLiteral("-4") << QStringLiteral("-o")
+                                                                   << QStringLiteral("addr") << QStringLiteral("show")
+                                                                   << QStringLiteral("dev") << QLatin1String(P2pDevice), &addrOut)
+                        && addrOut.contains(QLatin1String("inet "));
+        if (ok) {
+            wlog(QStringLiteral("%1 address ready in %2 ms: %3")
+                     .arg(QLatin1String(P2pDevice)).arg(m_clock.elapsed()).arg(addrOut));
+            finish(true, QString());
+        } else {
+            if (!dhcpOut.isEmpty())
+                wlog(QStringLiteral("udhcpc on %1: %2").arg(QLatin1String(P2pDevice), dhcpOut));
+            finish(false, QStringLiteral("DHCP failed on %1").arg(QLatin1String(P2pDevice)));
+        }
+    }
+
     void poll()
     {
+        if (m_p2pJoin) {
+            pollP2pJoin();
+            return;
+        }
         if (!m_joining || m_service.isEmpty())
             return;
         const QString state = connmanState(m_service);
@@ -737,7 +1077,8 @@ private:
     {
         QFile f(wifiStatePath());
         if (f.open(QIODevice::WriteOnly | QIODevice::Truncate))
-            QTextStream(&f) << m_previous << '\n' << m_service << '\n' << m_ifname << '\n' << m_powerSave << '\n';
+            QTextStream(&f) << m_previous << '\n' << m_service << '\n' << m_ifname << '\n'
+                            << m_powerSave << '\n' << (m_p2pJoin ? 1 : 0) << '\n';
     }
 
     QString m_ssid, m_pass, m_previous, m_service, m_ifname, m_powerSave;
@@ -748,6 +1089,7 @@ private:
     int m_batchPos = 0, m_phase1Left = 0, m_nudges = 0, m_listed = 0;
     qint64 m_scanStartedMs = 0;
     bool m_scanPending = false, m_seen = false, m_signals = false;
+    bool m_p2pJoin = false, m_widenedScan = false, m_dhcpStarted = false;
     QElapsedTimer m_clock;
     QTimer m_scanTimer;
     int m_scans = 0;
@@ -755,6 +1097,7 @@ private:
     bool m_busy = false;        // a join is running or its network is held
     bool m_joining = false;     // the reply to the caller is still owed
     QTimer m_poll, m_total;
+    QProcess m_supp, m_dhcp;
 };
 
 // ---- Wi-Fi offer lease ----
@@ -771,33 +1114,6 @@ QString offerStateDir() { return QFileInfo(offerStatePath()).absolutePath(); }
 QString dhcpConfPath() { return offerStateDir() + QStringLiteral("/udhcpd-p2p.conf"); }
 QString dhcpLeasePath() { return offerStateDir() + QStringLiteral("/udhcpd-p2p.leases"); }
 QString dhcpPidPath() { return offerStateDir() + QStringLiteral("/udhcpd-p2p.pid"); }
-
-QString tool(const QString &name)
-{
-    return QStandardPaths::findExecutable(name, QStringList() << QStringLiteral("/usr/sbin") << QStringLiteral("/sbin")
-                                                              << QStringLiteral("/usr/bin") << QStringLiteral("/bin"));
-}
-
-// Runs a tool with an argument list (never a shell). True when it exits normally with code 0.
-bool run(const QString &name, const QStringList &args, QString *out = nullptr, int timeoutMs = 5000)
-{
-    const QString exe = name.startsWith(QLatin1Char('/')) ? name : tool(name);
-    if (exe.isEmpty()) {
-        if (out)
-            *out = name + QStringLiteral(" is not installed");
-        return false;
-    }
-    QProcess p;
-    p.setProcessChannelMode(QProcess::MergedChannels);
-    p.start(exe, args);
-    bool ok = p.waitForStarted(timeoutMs) && p.waitForFinished(timeoutMs);
-    if (!ok)
-        p.kill();
-    ok = ok && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
-    if (out)
-        *out = QString::fromLocal8Bit(p.readAll()).trimmed();
-    return ok;
-}
 
 QVariant wpaGet(const QString &path, const char *iface, const QString &name)
 {
@@ -819,77 +1135,8 @@ QByteArray randomBytes(int n)
     return QByteArray();
 }
 
-bool writeProtectedFile(const QString &path, const QByteArray &data)
-{
-    const QByteArray native = QFile::encodeName(path);
-    const int fd = ::open(native.constData(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
-                          S_IRUSR | S_IWUSR);
-    if (fd < 0)
-        return false;
-    if (::fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
-        ::close(fd);
-        return false;
-    }
-    QFile file;
-    if (!file.open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
-        ::close(fd);
-        return false;
-    }
-    return file.write(data) == data.size() && file.flush();
-}
-
-bool pidIsOurs(qint64 pid, const char *marker = "udhcpd-p2p.conf")
-{
-    QFile f(QStringLiteral("/proc/%1/cmdline").arg(pid));
-    return pid > 1 && f.open(QIODevice::ReadOnly) && f.readAll().contains(marker);
-}
-
-// The add-on's own P2P-enabled wpa_supplicant (hostap) and its client. Optional: without them the
-// offer is a plain access point.
-const char P2pSupplicant[] = "/usr/libexec/mediashare-btd/wpa_supplicant";
-const char P2pCli[] = "/usr/libexec/mediashare-btd/wpa_cli";
-const char P2pCtrlDir[] = "/run/mediashare-btd-p2p";
-const char P2pDevice[] = "p2p0";            // the driver's spare P2P-client netdev
-const char P2pGroupPrefix[] = "p2p-p2p0-";  // wpa_supplicant names the group interface p2p-p2p0-<n>
 QString p2pConfPath() { return offerStateDir() + QStringLiteral("/p2p-supplicant.conf"); }
 QString p2pPidPath() { return offerStateDir() + QStringLiteral("/p2p-supplicant.pid"); }
-
-// One control command to the own wpa_supplicant; returns its reply. Never log a reply: it may hold
-// the passphrase.
-QString p2pCtrl(const QString &ifname, const QStringList &cmd)
-{
-    QString out;
-    run(QLatin1String(P2pCli), QStringList() << QStringLiteral("-p") << QLatin1String(P2pCtrlDir)
-                                             << QStringLiteral("-i") << ifname << cmd, &out);
-    return out;
-}
-
-// "key=value" lines of a wpa_cli reply.
-QMap<QString, QString> p2pFields(const QString &reply)
-{
-    QMap<QString, QString> m;
-    for (const QString &line : reply.split(QLatin1Char('\n'))) {
-        const int eq = line.indexOf(QLatin1Char('='));
-        if (eq > 0)
-            m.insert(line.left(eq), line.mid(eq + 1).trimmed());
-    }
-    return m;
-}
-
-// The interface type as iw prints it ("P2P-client", "managed", ...), empty when it does not exist.
-QString ifType(const QString &ifname)
-{
-    QString out;
-    if (!run(QStringLiteral("iw"), QStringList() << QStringLiteral("dev") << ifname << QStringLiteral("info"), &out))
-        return QString();
-    return QRegularExpression(QStringLiteral("\\btype (\\S+)")).match(out).captured(1);
-}
-
-bool p2pAvailable()
-{
-    return QFileInfo(QLatin1String(P2pSupplicant)).isExecutable() && QFileInfo(QLatin1String(P2pCli)).isExecutable()
-           && ifType(QLatin1String(P2pDevice)) == QLatin1String("P2P-client");
-}
 
 // One access point at a time, driven by the event loop. finished() is emitted once per start().
 class WifiOffer : public QObject
@@ -1304,28 +1551,7 @@ private:
     // state files.
     static void teardown(const State &s, QProcess *own, QProcess *ownSupp)
     {
-        if (own && own->state() != QProcess::NotRunning) {
-            wlog(QStringLiteral("stopping udhcpd"));
-            own->terminate();
-            if (!own->waitForFinished(2000)) {
-                own->kill();
-                own->waitForFinished(1000);
-            }
-        }
-        qint64 pid = s.pid;
-        if (pid <= 0) {
-            QFile pf(dhcpPidPath());
-            if (pf.open(QIODevice::ReadOnly))
-                pid = pf.readAll().trimmed().toLongLong();
-        }
-        if (pidIsOurs(pid)) {
-            wlog(QStringLiteral("stopping udhcpd pid %1").arg(pid));
-            ::kill(pid_t(pid), SIGTERM);
-            for (int i = 0; i < 20 && QFileInfo::exists(QStringLiteral("/proc/%1").arg(pid)); ++i)
-                QThread::msleep(100);
-            if (pidIsOurs(pid))
-                ::kill(pid_t(pid), SIGKILL);
-        }
+        stopHelperProcess(own, dhcpPidPath(), "udhcpd-p2p.conf", 2000, s.pid);
         QString out;
         for (int i = 0; i < 3 && !s.ifname.isEmpty()
                         && run(QStringLiteral("iptables"), dhcpRule(QStringLiteral("-C"), s.ifname), &out); ++i) {
@@ -1348,27 +1574,7 @@ private:
     {
         if (!s.ifname.isEmpty())
             p2pCtrl(QLatin1String(P2pDevice), QStringList() << QStringLiteral("p2p_group_remove") << s.ifname);
-        if (own && own->state() != QProcess::NotRunning) {
-            wlog(QStringLiteral("stopping the P2P wpa_supplicant"));
-            own->terminate();
-            if (!own->waitForFinished(3000)) {
-                own->kill();
-                own->waitForFinished(1000);
-            }
-        }
-        qint64 pid = s.p2pPid;
-        if (!pidIsOurs(pid, "p2p-supplicant.conf")) {
-            QFile pf(p2pPidPath());
-            pid = pf.open(QIODevice::ReadOnly) ? pf.readAll().trimmed().toLongLong() : 0;
-        }
-        if (pidIsOurs(pid, "p2p-supplicant.conf")) {
-            wlog(QStringLiteral("stopping the P2P wpa_supplicant pid %1").arg(pid));
-            ::kill(pid_t(pid), SIGTERM);
-            for (int i = 0; i < 30 && QFileInfo::exists(QStringLiteral("/proc/%1").arg(pid)); ++i)
-                QThread::msleep(100);
-            if (pidIsOurs(pid, "p2p-supplicant.conf"))
-                ::kill(pid_t(pid), SIGKILL);
-        }
+        stopHelperProcess(own, p2pPidPath(), "p2p-supplicant.conf", 3000, s.p2pPid);
         QString out;
         // Only this instance creates p2p-p2p0-* (the system wpa_supplicant has no P2P support).
         const QStringList left = QDir(QStringLiteral("/sys/class/net")).entryList(
@@ -1377,14 +1583,7 @@ private:
             wlog(QStringLiteral("deleting %1").arg(name));
             run(QStringLiteral("iw"), QStringList() << QStringLiteral("dev") << name << QStringLiteral("del"), &out);
         }
-        const QString dev = QLatin1String(P2pDevice);
-        const QString type = ifType(dev);
-        if (!type.isEmpty() && type != QLatin1String("P2P-client")) {
-            wlog(QStringLiteral("restoring %1 type (was %2)").arg(dev, type));
-            run(QStringLiteral("ifconfig"), QStringList() << dev << QStringLiteral("down"), &out);
-            run(QStringLiteral("iw"), QStringList() << QStringLiteral("dev") << dev << QStringLiteral("set")
-                                                    << QStringLiteral("type") << QStringLiteral("__p2pcl"), &out);
-        }
+        restoreP2pDeviceType();
         QDir(QLatin1String(P2pCtrlDir)).removeRecursively();
         QFile::remove(p2pConfPath());
         QFile::remove(p2pPidPath());
@@ -1486,6 +1685,10 @@ public:
             fail(QStringLiteral("another Wi-Fi join is active"));
             return;
         }
+        if (m_offer.busy()) {
+            fail(QStringLiteral("a Wi-Fi offer is active"));
+            return;
+        }
         if (!watch(who)) {
             fail(QStringLiteral("caller disconnected"));
             return;
@@ -1515,6 +1718,10 @@ public:
         }
         if (!m_offerHolder.isEmpty() || m_offer.busy()) {
             fail(QStringLiteral("another Wi-Fi offer is active"));
+            return;
+        }
+        if (m_wifi.busy()) {
+            fail(QStringLiteral("a Wi-Fi join is active"));
             return;
         }
         if (!watch(who)) {
@@ -1564,6 +1771,7 @@ public:
                  adapter.isEmpty() ? false : getProp(adapter, QStringLiteral("Discoverable")).toBool());
         o.insert(QStringLiteral("holders"), m_holders.size());
         o.insert(QStringLiteral("offering"), m_offer.busy());
+        o.insert(QStringLiteral("p2pJoin"), p2pJoinSupported());
         return QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact));
     }
 

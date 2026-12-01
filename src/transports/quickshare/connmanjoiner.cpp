@@ -39,6 +39,11 @@ QString ConnmanJoiner::unavailableReason() const
     return btAddonUnavailableReason(2, QStringLiteral("needs the Media Share Bluetooth add-on"));
 }
 
+bool ConnmanJoiner::canCoexistWithLan() const
+{
+    return btAddonSupportsP2pJoin();
+}
+
 void ConnmanJoiner::join(const QString &ssid, const QString &password, int frequencyMHz)
 {
     if (m_busy) {

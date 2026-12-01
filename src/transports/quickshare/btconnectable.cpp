@@ -38,6 +38,16 @@ QString btConnectableReasonFromProbe(const QByteArray &json, int minApiVersion)
     return QString();
 }
 
+bool btP2pJoinFromProbe(const QByteArray &json)
+{
+    const QJsonDocument doc = QJsonDocument::fromJson(json);
+    if (!doc.isObject())
+        return false;
+    const QJsonObject o = doc.object();
+    return o.value(QStringLiteral("apiVersion")).toInt() >= 5
+           && o.value(QStringLiteral("p2pJoin")).toBool();
+}
+
 BtConnectable::BtConnectable(QObject *parent) : QObject(parent) {}
 
 BtConnectable::~BtConnectable()
@@ -104,6 +114,12 @@ QString btAddonUnavailableReason(int minApiVersion, const QString &missingMessag
     return QString();
 }
 
+bool btAddonSupportsP2pJoin()
+{
+    const ProbeCache &c = queryProbe();
+    return !c.noBus && !c.callFailed && btP2pJoinFromProbe(c.json);
+}
+
 QString BtConnectable::unavailableReason()
 {
     const ProbeCache &c = queryProbe();
@@ -151,6 +167,7 @@ void BtConnectable::release()
 #else
 
 QString btAddonUnavailableReason(int, const QString &) { return QStringLiteral("built without D-Bus"); }
+bool btAddonSupportsP2pJoin() { return false; }
 QString BtConnectable::unavailableReason() { return QStringLiteral("built without D-Bus support"); }
 void BtConnectable::acquire() {}
 void BtConnectable::release() {}

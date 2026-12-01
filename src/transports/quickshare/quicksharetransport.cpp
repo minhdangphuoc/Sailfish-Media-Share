@@ -582,9 +582,10 @@ TransferSession *QuickShareTransport::send(const Peer &peer, const QList<FileIte
     }
     ConnectionConfig cfg = connectionConfig(viaBluetooth ? e.btAddress : e.addresses.value(0));
     cfg.medium = e.medium.isEmpty() ? m_lan.id() : e.medium;
-    if (viaBluetooth && !m_joiner.busy() && !m_lan.unavailableReason().isEmpty()) {
-        // Never hijack wlan0 via JoinWifi when a Wi-Fi/LAN network is already up;
-        // stay on Bluetooth RFCOMM so existing downloads/connections stay connected.
+    if (viaBluetooth && !m_joiner.busy()
+        && (!m_lan.unavailableReason().isEmpty() || m_joiner.canCoexistWithLan())) {
+        // Only run JoinWifi while wlan0 is up when mediashare-btd supports isolated p2p0 joins,
+        // so existing Wi-Fi/LAN connections and default routes are never disrupted.
         cfg.joiner = &m_joiner;
         if (cfg.requestMediums.isEmpty())
             cfg.requestMediums << MediumWifiDirect << MediumWifiHotspot;

@@ -1594,5 +1594,10 @@
         <source>The transfer is on the Transfers page. Finish or leave this page to see it.</source>
         <translation>The transfer is on the Transfers page. Finish or leave this page to see it.</translation>
     </message>
+    <message id="media_share-la-receive_app_desc">
+        <extracomment>Explanation under the Receive selector when receiving is enabled while the app is open</extracomment>
+        <source>Hides when the app is closed or the screen is locked. Active transfers finish in the background.</source>
+        <translation>Hides when the app is closed or the screen is locked. Active transfers finish in the background.</translation>
+    </message>
 </context>
 </TS>

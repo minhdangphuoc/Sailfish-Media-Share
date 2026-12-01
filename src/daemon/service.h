@@ -38,6 +38,8 @@ public:
     void setLocalSendServer(LocalSend::ReceiveServer *server);
     // Quit when idle for this long (ms); 0 disables.
     void setIdleTimeoutMs(int ms) { m_idleTimeoutMs = ms; }
+    // Keep AirDrop alive across brief window-focus changes (ms); 0 disables.
+    void setAirDropHoldMs(int ms);
     // Apply settings to transports and start what should run. Call once after wiring.
     void init();
     // Daemon exit: closes the request and progress notifications (results stay).
@@ -55,6 +57,15 @@ public:
     bool isClient(const QString &busName) const { return m_clients.contains(busName); }
     // A UI reports whether it is the foreground application. Cleared by clientGone().
     void setUiActive(const QString &busName, bool active);
+    // Screen lock state from MCE (tklock_mode_ind): hides receiving on all protocols
+    // while locked without interrupting in-flight transfers.
+    void setScreenLocked(bool locked);
+    bool screenLocked() const { return m_screenLocked; }
+
+public slots:
+    void onMceLockMode(const QString &mode);
+
+public:
 
     // D-Bus method bodies.
     QList<QVariantMap> peers() const;
@@ -66,7 +77,7 @@ public:
     bool cancel(const QString &transferId);
     // Sends a failed send again; returns the new transfer id, or empty with the error set.
     QString retry(const QString &transferId, QString *errName, QString *errMsg);
-    QVariantMap settingsMap() const;   // the settings plus the read-only receiveUntil
+    QVariantMap settingsMap() const;
     QList<QVariantMap> transfers() const;
     QList<QVariantMap> protocols() const;
     bool setProtocolEnabled(const QString &id, bool enabled);
@@ -161,17 +172,19 @@ private:
     QSet<QString> m_uiActive;   // bus names of UIs that are the foreground application
     std::function<qint64()> m_clock;
     QTimer m_tick;              // 1 Hz while a transfer is unfinished
-    qint64 m_modeUntilMs = 0;   // end of "10min", 0 otherwise
     int m_next = 1;
     // Part of every transfer id, different in each daemon run: a UI still holding an id from
     // a previous run must get "not found", never act on another transfer with the same number.
     QString m_runTag;
     bool m_recvApplied = false;
-    QTimer m_modeTimer;         // end of "10min"
     QTimer m_idleTick;
     QElapsedTimer m_idleSince;
     bool m_idleRunning = false;
     int m_idleTimeoutMs = 60000;
+    QTimer m_airdropHold;
+    int m_airdropHoldMs = 45000;
+    bool m_hadAirDropTransfer = false;
+    bool m_screenLocked = false;
 };
 
 } // namespace MediaShare

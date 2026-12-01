@@ -1,6 +1,8 @@
 #include <sailfishapp.h>
 
 #include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusMessage>
 #include <QGuiApplication>
 #include <QQmlContext>
 #include <QQuickView>
@@ -30,11 +32,6 @@ int main(int argc, char *argv[])
         app->installTranslator(&translator);
     }
 
-    MediaShareClient client;
-    UiService uiService;
-    uiService.registerOnBus();
-    QScopedPointer<QQuickView> view(SailfishApp::createView());
-
     // File URLs given on the command line behave like the share plugin hand-off.
     QStringList cmdFiles;
     const QStringList args = app->arguments();
@@ -42,6 +39,21 @@ int main(int argc, char *argv[])
         if (!args.at(i).startsWith(QLatin1Char('-')))
             cmdFiles << args.at(i);
     }
+
+    UiService uiService;
+    if (!uiService.registerOnBus()) {
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+                QStringLiteral("org.mediashare.ui"),
+                QStringLiteral("/org/mediashare/ui"),
+                QStringLiteral("org.mediashare.ui"),
+                QStringLiteral("openFiles"));
+        msg << QVariant::fromValue(cmdFiles);
+        QDBusConnection::sessionBus().call(msg, QDBus::Block, 3000);
+        return 0;
+    }
+
+    MediaShareClient client;
+    QScopedPointer<QQuickView> view(SailfishApp::createView());
 
     view->rootContext()->setContextProperty(QStringLiteral("client"), &client);
     view->rootContext()->setContextProperty(QStringLiteral("uiService"), &uiService);

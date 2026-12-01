@@ -14,3 +14,13 @@ scratchpad/
 *.user
 documentation.list
 .DS_Store
+graphify-out/
+tests/
+docs/
+tools/
+PLAN.md
+SPIKES.md
+TESTPLAN.md
+wireframe.html
+addons/airdrop/tools/
+addons/airdrop/kernel/

@@ -24,6 +24,8 @@ public:
     using QObject::QObject;
     // Empty when joining a network is possible, otherwise a short human readable reason.
     virtual QString unavailableReason() const { return QStringLiteral("not implemented"); }
+    // True when joining does not disrupt an already connected wlan0/LAN network.
+    virtual bool canCoexistWithLan() const { return false; }
     virtual bool busy() const { return false; }
     // Asynchronous. Ends with joined() or failed().
     virtual void join(const QString &ssid, const QString &password, int frequencyMHz) = 0;

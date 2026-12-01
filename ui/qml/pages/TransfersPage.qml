@@ -24,6 +24,7 @@ Page {
         showFocused()
     }
     onStatusChanged: showFocused()
+    Component.onCompleted: client.loadHistory()
 
     Connections {
         target: client.transfers
@@ -215,10 +216,109 @@ Page {
             }
         }
 
+        footer: Column {
+            width: listView.width
+            visible: client.available && client.history.count > 0
+
+            SectionHeader {
+                //% "History"
+                text: qsTrId("media_share-he-history")
+            }
+
+            Repeater {
+                model: Math.min(5, client.history.count)
+
+                BackgroundItem {
+                    id: historyRow
+
+                    readonly property var entry: typeof client.history.get === "function"
+                                                 ? client.history.get(index) : ({})
+                    readonly property bool received: entry && entry.direction !== "send"
+                    readonly property var paths: entry && entry.paths ? entry.paths : []
+
+                    width: listView.width
+                    height: Theme.itemSizeMedium
+
+                    onClicked: {
+                        if (received && paths.length === 1) {
+                            client.openFile(paths[0])
+                        } else {
+                            pageStack.push(Qt.resolvedUrl("HistoryPage.qml"))
+                        }
+                    }
+
+                    Icon {
+                        id: historyIcon
+
+                        x: Theme.horizontalPageMargin
+                        anchors.verticalCenter: parent.verticalCenter
+                        source: historyRow.received ? "image://theme/icon-m-download"
+                                                    : "image://theme/icon-m-upload"
+                        color: historyRow.highlighted ? Theme.highlightColor : Theme.primaryColor
+                    }
+
+                    Column {
+                        anchors {
+                            left: historyIcon.right
+                            leftMargin: Theme.paddingLarge
+                            right: parent.right
+                            rightMargin: Theme.horizontalPageMargin
+                            verticalCenter: parent.verticalCenter
+                        }
+
+                        Label {
+                            width: parent.width
+                            truncationMode: TruncationMode.Fade
+                            color: historyRow.highlighted ? Theme.highlightColor : Theme.primaryColor
+                            text: historyRow.entry ? (historyRow.entry.summary || "") : ""
+                        }
+
+                        Label {
+                            width: parent.width
+                            truncationMode: TruncationMode.Fade
+                            font.pixelSize: Theme.fontSizeExtraSmall
+                            color: historyRow.highlighted ? Theme.secondaryHighlightColor : Theme.secondaryColor
+                            text: historyRow.entry
+                                  ? ((historyRow.entry.peerName || "") + " · "
+                                     + (historyRow.entry.protocolName || "") + " · "
+                                     + (historyRow.entry.timeText || ""))
+                                  : ""
+                        }
+                    }
+                }
+            }
+
+            BackgroundItem {
+                width: listView.width
+                height: Theme.itemSizeSmall
+                visible: client.history.count > 5
+
+                onClicked: pageStack.push(Qt.resolvedUrl("HistoryPage.qml"))
+
+                Label {
+                    x: Theme.horizontalPageMargin
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: Theme.highlightColor
+                    font.pixelSize: Theme.fontSizeSmall
+                    //% "History"
+                    text: qsTrId("media_share-he-history")
+                }
+            }
+        }
+
         PullDownMenu {
-            visible: page.finishedCount > 0
+            visible: page.finishedCount > 0 || client.history.count > 0
 
             MenuItem {
+                visible: client.history.count > 0
+                //% "History"
+                text: qsTrId("media_share-me-history")
+
+                onClicked: pageStack.push(Qt.resolvedUrl("HistoryPage.qml"))
+            }
+
+            MenuItem {
+                visible: page.finishedCount > 0
                 //% "Clear finished transfers"
                 text: qsTrId("media_share-me-clear_finished")
 
@@ -227,7 +327,7 @@ Page {
         }
 
         ViewPlaceholder {
-            enabled: listView.count === 0
+            enabled: listView.count === 0 && client.history.count === 0
             //% "No transfers"
             text: qsTrId("media_share-ph-no_transfers")
             hintText: client.available

@@ -150,8 +150,8 @@ void AirDropTransport::onBackendState(const QString &state, const QString &code,
             m_starting = false;
             m_running = true;
             m_availability = Availability::available();
-            if (m_backend && !m_discoveryEnabled)
-                m_backend->setDiscovery(false);
+            if (m_backend)
+                m_backend->setDiscovery(m_discoveryEnabled);
             emit started();
         }
     } else if (state == QLatin1String("idle")) {

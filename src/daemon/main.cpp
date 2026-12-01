@@ -12,20 +12,136 @@
 #endif
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
+#include <QDBusMessage>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
+#include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
 #include <QLocale>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QNetworkConfigurationManager>
 #include <QSocketNotifier>
 #include <QTimer>
 #include <QTranslator>
 
+#include <cstdio>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace MediaShare;
+
+namespace {
+
+QMutex g_logMutex;
+FILE *g_logFile = nullptr;
+QString g_logPath;
+qint64 g_logBytes = 0;
+const qint64 MaxLogBytes = 20LL * 1024 * 1024;
+
+bool devLogEnabled()
+{
+#ifdef MEDIASHARE_DEV_LOGS
+    return true;
+#else
+    return qEnvironmentVariableIsSet("MEDIASHARE_DEV_LOG");
+#endif
+}
+
+FILE *openProtectedAppend(const QString &path)
+{
+    const QByteArray native = QFile::encodeName(path);
+    const int fd = ::open(native.constData(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
+                          S_IRUSR | S_IWUSR);
+    if (fd < 0)
+        return nullptr;
+    ::fchmod(fd, S_IRUSR | S_IWUSR);
+    FILE *f = ::fdopen(fd, "a");
+    if (!f)
+        ::close(fd);
+    return f;
+}
+
+void rotateLogIfNeeded()
+{
+    if (g_logPath.isEmpty())
+        return;
+    if (g_logFile && g_logBytes < MaxLogBytes)
+        return;
+    const QFileInfo fi(g_logPath);
+    if (!g_logFile && (!fi.exists() || fi.size() < MaxLogBytes)) {
+        g_logBytes = fi.exists() ? fi.size() : 0;
+        g_logFile = openProtectedAppend(g_logPath);
+        return;
+    }
+    if (g_logFile) {
+        fclose(g_logFile);
+        g_logFile = nullptr;
+    }
+    QFile::remove(g_logPath + QStringLiteral(".2"));
+    QFile::rename(g_logPath + QStringLiteral(".1"), g_logPath + QStringLiteral(".2"));
+    QFile::rename(g_logPath, g_logPath + QStringLiteral(".1"));
+    g_logBytes = 0;
+    g_logFile = openProtectedAppend(g_logPath);
+}
+
+void devMessageHandler(QtMsgType type, const QMessageLogContext &, const QString &msg)
+{
+    const char *level = "INFO";
+    switch (type) {
+    case QtDebugMsg:    level = "DEBUG"; break;
+    case QtInfoMsg:     level = "INFO"; break;
+    case QtWarningMsg:  level = "WARN"; break;
+    case QtCriticalMsg: level = "CRIT"; break;
+    case QtFatalMsg:    level = "FATAL"; break;
+    }
+    const QByteArray ts = QDateTime::currentDateTimeUtc().toString(Qt::ISODate).toUtf8();
+    const QByteArray line = ts + " [" + level + "] " + msg.toUtf8() + '\n';
+    QMutexLocker lock(&g_logMutex);
+    fwrite(line.constData(), 1, size_t(line.size()), stderr);
+    fflush(stderr);
+    if (g_logFile) {
+        g_logBytes += qint64(fwrite(line.constData(), 1, size_t(line.size()), g_logFile));
+        fflush(g_logFile);
+        if (g_logBytes >= MaxLogBytes)
+            rotateLogIfNeeded();
+    }
+}
+
+void initDevLogging(const QString &dataDir)
+{
+    if (!devLogEnabled())
+        return;
+    const QString dir = dataDir + QStringLiteral("/logs");
+    QDir().mkpath(dir);
+    ::chmod(QFile::encodeName(dir).constData(), S_IRWXU);
+    {
+        QMutexLocker lock(&g_logMutex);
+        g_logPath = dir + QStringLiteral("/media-shared.log");
+        rotateLogIfNeeded();
+    }
+    qInstallMessageHandler(devMessageHandler);
+}
+
+void closeDevLogging()
+{
+    qInstallMessageHandler(nullptr);
+    QMutexLocker lock(&g_logMutex);
+    if (g_logFile) {
+        fclose(g_logFile);
+        g_logFile = nullptr;
+    }
+}
+
+} // namespace
 
 static int sigFd[2] = { -1, -1 };
 
@@ -61,6 +177,7 @@ int main(int argc, char **argv)
     }
 
     Settings settings(Settings::defaultDataDir());
+    initDevLogging(settings.dataDir());
     History history(settings.dataDir());
     Notifier notifier;
     TransportManager manager;
@@ -113,6 +230,31 @@ int main(int argc, char **argv)
     if (!bus.registerObject(QStringLiteral("/org/mediashare/MediaShare"), &service)) {
         printf("media-shared: cannot register object\n");
         return 1;
+    }
+
+    // Watch Sailfish MCE lock-screen state so receiving hides while locked without
+    // interrupting any transfer already in progress.
+    QDBusConnection sysBus = QDBusConnection::systemBus();
+    if (sysBus.isConnected()) {
+        sysBus.connect(QStringLiteral("com.nokia.mce"),
+                       QStringLiteral("/com/nokia/mce/signal"),
+                       QStringLiteral("com.nokia.mce.signal"),
+                       QStringLiteral("tklock_mode_ind"),
+                       &service, SLOT(onMceLockMode(QString)));
+        QDBusMessage q = QDBusMessage::createMethodCall(
+            QStringLiteral("com.nokia.mce"),
+            QStringLiteral("/com/nokia/mce/request"),
+            QStringLiteral("com.nokia.mce.request"),
+            QStringLiteral("get_tklock_mode"));
+        QDBusPendingCall call = sysBus.asyncCall(q);
+        auto *watcher = new QDBusPendingCallWatcher(call, &service);
+        QObject::connect(watcher, &QDBusPendingCallWatcher::finished, &service,
+                         [&service, watcher] {
+            QDBusPendingReply<QString> reply = *watcher;
+            if (reply.isValid())
+                service.onMceLockMode(reply.value());
+            watcher->deleteLater();
+        });
     }
 
     // Connectivity changes: re-probe (Unavailable <-> Running happens by itself) and
@@ -174,5 +316,6 @@ int main(int argc, char **argv)
     signal(SIGINT, SIG_DFL);
     close(sigFd[0]);
     close(sigFd[1]);
+    closeDevLogging();
     return rc;
 }

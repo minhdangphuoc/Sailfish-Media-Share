@@ -20,6 +20,7 @@ public:
     ~ConnmanJoiner() override;
 
     QString unavailableReason() const override;
+    bool canCoexistWithLan() const override;
     bool busy() const override { return m_busy; }
     void join(const QString &ssid, const QString &password, int frequencyMHz) override;
     void leave() override;

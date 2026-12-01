@@ -10,7 +10,11 @@ ComboBox {
 
     //% "Receive"
     label: qsTrId("media_share-la-receive")
-    description: ReceiveMode.description(mode)
+    description: mode === "app"
+                 //: Explanation under the Receive selector when receiving is enabled while the app is open
+                 //% "Hides when the app is closed or the screen is locked. Active transfers finish in the background."
+                 ? qsTrId("media_share-la-receive_app_desc")
+                 : ""
     currentIndex: Math.max(0, ReceiveMode.modes.indexOf(mode))
     menu: ContextMenu {
         MenuItem {
@@ -23,18 +27,6 @@ ComboBox {
             text: ReceiveMode.label("app")
 
             onClicked: root.select("app")
-        }
-
-        MenuItem {
-            text: ReceiveMode.label("10min")
-
-            onClicked: root.select("10min")
-        }
-
-        MenuItem {
-            text: ReceiveMode.label("always")
-
-            onClicked: root.select("always")
         }
     }
 

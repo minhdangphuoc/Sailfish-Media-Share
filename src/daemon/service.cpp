@@ -8,16 +8,40 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QMimeDatabase>
+#include <QNetworkInterface>
 #include <QPointer>
 #include <QTcpSocket>
 #include <QUrl>
+#include <cstdio>
 #include <memory>
 
 namespace MediaShare {
+
+static bool svcDevLogEnabled()
+{
+#ifdef MEDIASHARE_DEV_LOGS
+    return true;
+#else
+    return qEnvironmentVariableIsSet("MEDIASHARE_DEV_LOG");
+#endif
+}
+
+static void svcLog(const QString &msg)
+{
+    if (!svcDevLogEnabled())
+        return;
+    static QElapsedTimer s_clock;
+    if (!s_clock.isValid())
+        s_clock.start();
+    const qint64 ms = s_clock.elapsed();
+    printf("mediashare: [+%lld.%03lld s] %s\n", ms / 1000, ms % 1000, qPrintable(msg));
+    fflush(stdout);
+}
 
 static const int FinishedKeepMs = 10 * 60 * 1000;
 static const int EmitIntervalMs = 250;   // <= 4 progress signals per second per transfer
@@ -88,34 +112,31 @@ Service::Service(Settings *settings, History *history, NotificationSink *sink,
       m_clock([] { return QDateTime::currentMSecsSinceEpoch(); })
 {
     connect(m_manager->registry(), &PeerRegistry::peerAdded, this,
-            [this](const QString &id) { emit peerAdded(peerMap(id)); });
+            [this](const QString &id) {
+                const QVariantMap p = peerMap(id);
+                svcLog(QStringLiteral("peer added: %1 name=%2 protocols=[%3] preferred=%4")
+                           .arg(id, p.value(QStringLiteral("name")).toString(),
+                                p.value(QStringLiteral("protocols")).toStringList().join(QLatin1Char(',')),
+                                p.value(QStringLiteral("preferred")).toString()));
+                emit peerAdded(p);
+            });
     connect(m_manager->registry(), &PeerRegistry::peerChanged, this,
             [this](const QString &id) { emit peerChanged(peerMap(id)); });
-    connect(m_manager->registry(), &PeerRegistry::peerRemoved, this, &Service::peerRemoved);
+    connect(m_manager->registry(), &PeerRegistry::peerRemoved, this, [this](const QString &id) {
+        svcLog(QStringLiteral("peer removed: %1").arg(id));
+        emit peerRemoved(id);
+    });
     connect(m_manager, &TransportManager::protocolChanged, this,
             [this](const QString &id) { emit protocolChanged(protocolMap(id)); });
     connect(m_manager, &TransportManager::incomingRequest, this, &Service::onIncoming);
 
     connect(m_settings, &Settings::changed, this, [this](const QString &key, const QVariant &v) {
-        if (key == QLatin1String("receiveMode")) {
-            if (v.toString() == QLatin1String("10min"))
-                m_modeTimer.start(ModeWindowMs);
-            else
-                m_modeTimer.stop();
-            const qint64 until = m_modeTimer.isActive() ? now() + ModeWindowMs : 0;
-            if (until != m_modeUntilMs) {
-                m_modeUntilMs = until;
-                emit settingChanged(QStringLiteral("receiveUntil"), until);
-            }
-        } else if (key == QLatin1String("pin")) {
+        if (key == QLatin1String("pin")) {
             applyPin();
         }
         emit settingChanged(key, v);
         apply();
     });
-    m_modeTimer.setSingleShot(true);
-    connect(&m_modeTimer, &QTimer::timeout, this,
-            [this] { m_settings->set(QStringLiteral("receiveMode"), QStringLiteral("off")); });
 
     // The tick compares transfer maps; their file lists need a comparator for that.
     if (!QMetaType::hasRegisteredComparators<QList<QVariantMap>>())
@@ -125,6 +146,21 @@ Service::Service(Settings *settings, History *history, NotificationSink *sink,
 
     m_idleTick.setInterval(5000);
     connect(&m_idleTick, &QTimer::timeout, this, &Service::checkIdle);
+
+    m_airdropHold.setSingleShot(true);
+    connect(&m_airdropHold, &QTimer::timeout, this, [this] {
+        svcLog(QStringLiteral("airdrop cooldown hold expired"));
+        apply();
+    });
+}
+
+void Service::setAirDropHoldMs(int ms)
+{
+    m_airdropHoldMs = qMax(0, ms);
+    if (m_airdropHoldMs == 0 && m_airdropHold.isActive()) {
+        m_airdropHold.stop();
+        apply();
+    }
 }
 
 void Service::setLocalSendServer(LocalSend::ReceiveServer *server)
@@ -136,9 +172,6 @@ void Service::setLocalSendServer(LocalSend::ReceiveServer *server)
 
 void Service::init()
 {
-    // "10min" does not survive a restart: the window starts when it is chosen.
-    if (m_settings->receiveMode() == QLatin1String("10min"))
-        m_settings->set(QStringLiteral("receiveMode"), QStringLiteral("off"));
     m_policy.start();   // notifications a previous run left behind
     applyPin();
     apply();
@@ -152,21 +185,18 @@ void Service::shutdown()
 
 QVariantMap Service::settingsMap() const
 {
-    QVariantMap m = m_settings->all();
-    m["receiveUntil"] = m_modeUntilMs;
-    return m;
+    return m_settings->all();
 }
 
 bool Service::receiveActive() const
 {
-    const QString mode = m_settings->receiveMode();
-    if (mode == QLatin1String("always"))
-        return true;
-    if (mode == QLatin1String("10min"))
-        return m_modeTimer.isActive();
-    if (mode == QLatin1String("app"))
-        return hasClients();
-    return false;
+    // Quick Share and LocalSend stay ready to receive while the app is open
+    // (including when minimized to Cover / running in the background), and hide
+    // when the app is closed or the screen is locked. AirDrop uses its own
+    // active/hold gate in apply().
+    return m_settings->receiveMode() == QLatin1String("app")
+        && (hasClients() || !m_uiActive.isEmpty())
+        && !m_screenLocked;
 }
 
 bool Service::idle() const
@@ -208,17 +238,36 @@ void Service::applyPin()
 void Service::apply()
 {
     bool active = false;
+    bool airdropTransfer = false;
     bool nonAirDropTransfer = false;
     for (const Record &r : m_transfers) {
         if (!r.recorded) {
             active = true;
-            if (r.protocol != QLatin1String("airdrop"))
+            if (r.protocol == QLatin1String("airdrop"))
+                airdropTransfer = true;
+            else
                 nonAirDropTransfer = true;
         }
     }
+    const bool uiActive = !m_uiActive.isEmpty() && !m_screenLocked;
     const bool recv = receiveActive();
-    const bool run = hasClients() || recv || active;
+    const bool run = uiActive || recv || active;
     const bool recvChanged = recv != m_recvApplied;
+
+    if (m_hadAirDropTransfer && !airdropTransfer && !uiActive && !nonAirDropTransfer
+        && !m_screenLocked && m_airdropHoldMs > 0
+        && m_settings->protocolEnabled(QStringLiteral("airdrop"))
+        && m_manager->transport(QStringLiteral("airdrop")) != nullptr) {
+        m_airdropHold.start(m_airdropHoldMs);
+    }
+    m_hadAirDropTransfer = airdropTransfer;
+    if (m_screenLocked || nonAirDropTransfer || !m_settings->protocolEnabled(QStringLiteral("airdrop")))
+        m_airdropHold.stop();
+
+    const bool airdropHold = m_airdropHold.isActive();
+    // Never abort an in-flight AirDrop transfer if another protocol starts sending;
+    // only yield AirDrop when it has no active transfer of its own.
+    const bool airdropKeep = airdropTransfer || (!nonAirDropTransfer && (uiActive || airdropHold));
 
     if (recvChanged) {
         m_recvApplied = recv;
@@ -229,8 +278,8 @@ void Service::apply()
     // work while global Receive is off, and incoming offers are gated by a live receive
     // toggle that needs no restart.
     if (AirDropTransport *ad = airDrop(m_manager)) {
-        ad->setReceiveEnabled(recv);
-        ad->setDiscoveryEnabled(hasClients());
+        ad->setReceiveEnabled(m_settings->receiveMode() == QLatin1String("app") && airdropKeep);
+        ad->setDiscoveryEnabled(uiActive || airdropHold);
     }
     if (QuickShareTransport *qs = quickShare(m_manager))
         qs->setReceiveEnabled(recv);
@@ -246,9 +295,11 @@ void Service::apply()
         const bool sendCapableWhileRecvOff =
             id == QLatin1String("localsend") || isAirDrop || id == QLatin1String("quickshare");
         const bool needsRecv = !sendCapableWhileRecvOff && t && t->capabilities().receive;
-        const bool pausedForRadio = isAirDrop && nonAirDropTransfer;
-        const bool want = !pausedForRadio && (needsRecv ? (recv || active) : run)
-                          && m_settings->protocolEnabled(id);
+        const bool pausedForRadio = isAirDrop && nonAirDropTransfer && !airdropTransfer;
+        const bool want = isAirDrop
+            ? (airdropKeep && m_settings->protocolEnabled(id))
+            : (!pausedForRadio && (needsRecv ? (recv || active) : run)
+               && m_settings->protocolEnabled(id));
         // The listener is opened or closed in start()/stop(), so a change of the receive
         // wish needs a restart of a running protocol — except AirDrop and Quick Share,
         // which toggle their receiver live above without dropping discovery or in-flight sends.
@@ -264,6 +315,7 @@ void Service::clientSeen(const QString &busName)
     if (m_clients.contains(busName))
         return;
     m_clients.insert(busName);
+    svcLog(QStringLiteral("client connected: %1 (clients=%2)").arg(busName).arg(m_clients.size()));
     apply();
     if (QuickShareTransport *qs = quickShare(m_manager))
         qs->wakePeers(15000);
@@ -272,18 +324,50 @@ void Service::clientSeen(const QString &busName)
 void Service::clientGone(const QString &busName)
 {
     setUiActive(busName, false);
-    if (m_clients.remove(busName))
+    if (m_clients.remove(busName)) {
+        svcLog(QStringLiteral("client gone: %1 (clients=%2)").arg(busName).arg(m_clients.size()));
         apply();
+    }
+}
+
+void Service::setScreenLocked(bool locked)
+{
+    if (m_screenLocked == locked)
+        return;
+    m_screenLocked = locked;
+    svcLog(QStringLiteral("screenLocked=%1").arg(locked ? QStringLiteral("true") : QStringLiteral("false")));
+    if (locked)
+        m_airdropHold.stop();
+    apply();
+}
+
+void Service::onMceLockMode(const QString &mode)
+{
+    setScreenLocked(mode == QLatin1String("locked"));
 }
 
 void Service::setUiActive(const QString &busName, bool active)
 {
+    const bool wasUiActive = !m_uiActive.isEmpty();
     if (active)
         m_uiActive.insert(busName);
     else
         m_uiActive.remove(busName);
     const bool uiActive = !m_uiActive.isEmpty();
+    svcLog(QStringLiteral("uiActive(%1)=%2 (activeUis=%3)")
+               .arg(busName, active ? QStringLiteral("true") : QStringLiteral("false"))
+               .arg(m_uiActive.size()));
     m_policy.setUiActive(uiActive);
+    if (uiActive != wasUiActive) {
+        if (uiActive) {
+            m_airdropHold.stop();
+        } else if (m_airdropHoldMs > 0
+                   && m_settings->protocolEnabled(QStringLiteral("airdrop"))
+                   && m_manager->transport(QStringLiteral("airdrop")) != nullptr) {
+            m_airdropHold.start(m_airdropHoldMs);
+        }
+        apply();
+    }
     if (QuickShareTransport *qs = quickShare(m_manager)) {
         qs->setActiveScanning(uiActive);
         if (active)
@@ -408,12 +492,24 @@ QVariantMap Service::runSelfTest(const QString &id)
             if (p.protocol != QLatin1String("tcp"))
                 continue;
             QTcpSocket s;
-            s.connectToHost(QHostAddress::LocalHost, p.port);
+            QHostAddress target(QHostAddress::LocalHost);
+            if (id == QLatin1String("airdrop")) {
+                const QNetworkInterface awdl = QNetworkInterface::interfaceFromName(QStringLiteral("awdl0"));
+                for (const QNetworkAddressEntry &entry : awdl.addressEntries()) {
+                    if (entry.ip().protocol() == QAbstractSocket::IPv6Protocol) {
+                        target = entry.ip();
+                        if (target.scopeId().isEmpty())
+                            target.setScopeId(QStringLiteral("awdl0"));
+                        break;
+                    }
+                }
+            }
+            s.connectToHost(target, p.port);
             const bool up = s.waitForConnected(500);
             checks << QStringLiteral("tcp %1 listening: %2").arg(p.port).arg(up ? "yes" : "no");
             // A transport without a receive server legitimately has nothing on its port.
             const bool receiving = t->capabilities().receive
-                && (id != QLatin1String("quickshare") || receiveActive());
+                && ((id != QLatin1String("quickshare") && id != QLatin1String("airdrop")) || receiveActive());
             if (!up && receiving)
                 ok = false;
         }
@@ -652,13 +748,27 @@ void Service::onSessionState(const QString &id)
         r->tracker.start(nowMs, r->session->transferredBytes());
     }
     if (r->session->isFinished()) {
+        svcLog(QStringLiteral("transfer %1 (%2 %3) -> %4 (%5/%6 bytes, code=%7, err=%8)")
+                   .arg(id, r->protocol,
+                        r->session->direction() == TransferSession::Send ? QStringLiteral("send")
+                                                                         : QStringLiteral("receive"),
+                        stateName(r->session->state()))
+                   .arg(r->session->transferredBytes())
+                   .arg(r->session->totalBytes())
+                   .arg(r->session->errorCode(), r->session->error()));
         finish(*r);         // moves received files first, so the final map has their paths
         return;
     }
     if (awaitingUser(*r) && !r->announced) {
+        svcLog(QStringLiteral("transfer %1 (%2 receive) awaiting user accept (%3 files, %4 bytes)")
+                   .arg(id, r->protocol)
+                   .arg(r->session->files().size())
+                   .arg(r->session->totalBytes()));
         announce(*r);
         return;
     }
+    svcLog(QStringLiteral("transfer %1 (%2) -> %3")
+               .arg(id, r->protocol, stateName(r->session->state())));
     emitTransfer(*r);   // state changes are never throttled
     apply();
 }
@@ -699,6 +809,7 @@ void Service::onSessionGone(const QString &id)
         r->last["protocol"] = r->protocol;
     }
     record(*r);
+    svcLog(QStringLiteral("transfer %1 (%2) session destroyed mid-transfer -> failed").arg(id, r->protocol));
     emit transferChanged(r->last);
     m_policy.update(r->last, r->finishedMs);
     apply();
@@ -909,6 +1020,9 @@ QString Service::sendItems(const MergedPeer &peer, const QList<FileItem> &items,
         }
     }
     const QString id = track(s, proto, peer.id, tempFile);
+    svcLog(QStringLiteral("send %1 via %2 -> %3 (%4 items)")
+               .arg(id, proto, peer.name)
+               .arg(items.size()));
     m_transfers[id].peerName = peer.name;
     if (text) {     // kept for Retry: the temporary file is removed when the transfer ends
         m_transfers[id].isText = true;

@@ -1,8 +1,6 @@
 [Unit]
 Description=Media Share daemon
-# Started on demand through D-Bus activation (org.mediashare.MediaShare.service). The
-# [Install] section lets users with receive mode "always" start it at login too, so that
-# files can arrive after a reboot without opening the app.
+# Started on demand through D-Bus activation (org.mediashare.MediaShare.service).
 After=dbus.socket
 
 [Service]
@@ -12,6 +10,3 @@ ExecStart=/usr/bin/media-shared
 # The daemon exits by itself after 60 s idle (exit code 0), so only restart on failure.
 Restart=on-failure
 RestartSec=5
-
-[Install]
-WantedBy=user-session.target

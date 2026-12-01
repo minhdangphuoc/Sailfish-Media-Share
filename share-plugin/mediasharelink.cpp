@@ -158,6 +158,10 @@ void MediaShareDaemonSession::refresh()
     if (m_released || m_refreshPending)
         return;
     m_refreshPending = true;
+    if (!m_uiActiveSent) {
+        m_uiActiveSent = true;
+        call(QStringLiteral("SetUiActive"), { true });
+    }
     QDBusPendingCallWatcher *peers = call(QStringLiteral("GetPeers"));
     connect(peers, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
         w->deleteLater();
@@ -258,6 +262,10 @@ void MediaShareDaemonSession::sendCancel()
 void MediaShareDaemonSession::release()
 {
     m_released = true;
+    if (m_uiActiveSent) {
+        m_uiActiveSent = false;
+        call(QStringLiteral("SetUiActive"), { false });
+    }
     finishIfReleased();
 }
 

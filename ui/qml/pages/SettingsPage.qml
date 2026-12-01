@@ -35,51 +35,6 @@ Page {
             }
 
             SectionHeader {
-                //% "Receiving"
-                text: qsTrId("media_share-se-receiving")
-            }
-
-            ReceiveModeBox {
-                enabled: client.available
-            }
-
-            Label {
-                x: Theme.horizontalPageMargin
-                width: parent.width - 2 * Theme.horizontalPageMargin
-                height: implicitHeight + Theme.paddingMedium
-                wrapMode: Text.Wrap
-                color: Theme.secondaryColor
-                font.pixelSize: Theme.fontSizeExtraSmall
-                //% "Accept or decline incoming files in notifications. Nothing is saved until you accept."
-                text: qsTrId("media_share-la-receive_notification_hint")
-            }
-
-            PasswordField {
-                id: pinField
-
-                width: parent.width
-                enabled: client.available
-                // The service refuses a longer PIN
-                maximumLength: 32
-                //% "LocalSend PIN"
-                label: qsTrId("media_share-la-localsend_pin")
-                //% "LocalSend PIN (not set)"
-                placeholderText: qsTrId("media_share-ph-localsend_pin_not_set")
-                //% "Senders must enter this PIN to offer files through LocalSend. Up to 32 characters. Leave empty for no PIN."
-                description: qsTrId("media_share-la-localsend_pin_description")
-                text: client.settings.pin || ""
-                EnterKey.iconSource: "image://theme/icon-m-enter-close"
-
-                EnterKey.onClicked: focus = false
-                // Commit on Enter and when focus leaves the field
-                onActiveFocusChanged: {
-                    if (!activeFocus && text !== (client.settings.pin || "")) {
-                        client.setSetting("pin", text)
-                    }
-                }
-            }
-
-            SectionHeader {
                 //% "This device"
                 text: qsTrId("media_share-se-this_device")
             }
@@ -92,8 +47,6 @@ Page {
                 //% "Device name"
                 label: qsTrId("media_share-la-device_name")
                 placeholderText: label
-                //% "Shown on nearby devices."
-                description: qsTrId("media_share-la-device_name_description")
                 text: client.settings.deviceName || ""
                 EnterKey.iconSource: "image://theme/icon-m-enter-close"
 
@@ -120,44 +73,72 @@ Page {
             Repeater {
                 model: client.protocols
 
-                Row {
-                    width: column.width
+                BackgroundItem {
+                    id: methodRow
 
-                    ProtocolSwitch {
-                        width: parent.width - detailsButton.width
-                        protocolId: model.id
-                        protocolName: model.name
-                        protocolEnabled: model.enabled
-                        protocolState: model.state
-                        text: model.experimental
-                              //: Name of a protocol whose support is experimental. %1 = protocol name, for example AirDrop
-                              //% "%1 (experimental)"
-                              ? qsTrId("media_share-la-protocol_experimental").arg(model.name)
-                              : model.name
-                        // State word and the reason the service gives, for example why the protocol cannot run
-                        description: model.statusText
+                    width: column.width
+                    height: Math.max(Theme.itemSizeMedium, methodLabels.height + 2 * Theme.paddingMedium)
+
+                    onClicked: pageStack.push(Qt.resolvedUrl("ProtocolPage.qml"), {"protocolId": model.id})
+
+                    Switch {
+                        id: methodSwitch
+
+                        x: Theme.horizontalPageMargin - Theme.paddingMedium
+                        anchors.verticalCenter: parent.verticalCenter
+                        automaticCheck: false
+                        checked: model.enabled
+                        enabled: client.available && (model.enabled || model.state !== "unavailable")
+
+                        onClicked: client.setProtocolEnabled(model.id, !model.enabled)
                     }
 
-                    IconButton {
-                        id: detailsButton
+                    Column {
+                        id: methodLabels
 
-                        anchors.verticalCenter: parent.verticalCenter
-                        icon.source: "image://theme/icon-m-right"
+                        anchors {
+                            left: methodSwitch.right
+                            leftMargin: Theme.paddingSmall
+                            right: methodArrow.left
+                            rightMargin: Theme.paddingMedium
+                            verticalCenter: parent.verticalCenter
+                        }
 
-                        onClicked: pageStack.push(Qt.resolvedUrl("ProtocolPage.qml"), {"protocolId": model.id})
+                        Label {
+                            width: parent.width
+                            color: methodRow.highlighted ? Theme.highlightColor : Theme.primaryColor
+                            truncationMode: TruncationMode.Fade
+                            text: model.experimental
+                                  //: Name of a protocol whose support is experimental. %1 = protocol name, for example AirDrop
+                                  //% "%1 (experimental)"
+                                  ? qsTrId("media_share-la-protocol_experimental").arg(model.name)
+                                  : model.name
+                        }
+
+                        Label {
+                            width: parent.width
+                            visible: text !== ""
+                            color: model.state === "unavailable"
+                                   ? Theme.errorColor
+                                   : (methodRow.highlighted ? Theme.secondaryHighlightColor : Theme.secondaryColor)
+                            font.pixelSize: Theme.fontSizeExtraSmall
+                            truncationMode: TruncationMode.Fade
+                            text: model.statusText
+                        }
+                    }
+
+                    Icon {
+                        id: methodArrow
+
+                        anchors {
+                            right: parent.right
+                            rightMargin: Theme.horizontalPageMargin
+                            verticalCenter: parent.verticalCenter
+                        }
+                        source: "image://theme/icon-m-right"
+                        color: methodRow.highlighted ? Theme.highlightColor : Theme.secondaryColor
                     }
                 }
-            }
-
-            Label {
-                x: Theme.horizontalPageMargin
-                width: parent.width - 2 * Theme.horizontalPageMargin
-                height: implicitHeight + Theme.paddingMedium
-                wrapMode: Text.Wrap
-                color: Theme.secondaryColor
-                font.pixelSize: Theme.fontSizeExtraSmall
-                //% "Sharing runs while the app is open, receiving is on, or a transfer is active."
-                text: qsTrId("media_share-la-protocols_hint")
             }
 
             SectionHeader {
@@ -186,10 +167,31 @@ Page {
                 checked: !!client.settings.sortPictures
                 //% "Sort pictures into Pictures"
                 text: qsTrId("media_share-sw-sort_pictures")
-                //% "Received pictures are moved to Pictures/MediaShare instead of the save folder."
-                description: qsTrId("media_share-la-sort_pictures_description")
 
                 onClicked: client.setSetting("sortPictures", !checked)
+            }
+
+            PasswordField {
+                id: pinField
+
+                width: parent.width
+                enabled: client.available
+                // The service refuses a longer PIN
+                maximumLength: 32
+                //% "LocalSend PIN"
+                label: qsTrId("media_share-la-localsend_pin")
+                //% "LocalSend PIN (not set)"
+                placeholderText: qsTrId("media_share-ph-localsend_pin_not_set")
+                text: client.settings.pin || ""
+                EnterKey.iconSource: "image://theme/icon-m-enter-close"
+
+                EnterKey.onClicked: focus = false
+                // Commit on Enter and when focus leaves the field
+                onActiveFocusChanged: {
+                    if (!activeFocus && text !== (client.settings.pin || "")) {
+                        client.setSetting("pin", text)
+                    }
+                }
             }
 
             SectionHeader {

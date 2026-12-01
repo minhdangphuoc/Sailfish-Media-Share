@@ -54,6 +54,7 @@ systemctl daemon-reload
 
 %files
 %{_bindir}/mediashare-btd
+%{_libexecdir}/mediashare-btd/udhcpc-script
 %{_libexecdir}/mediashare-btd/wpa_supplicant
 %{_libexecdir}/mediashare-btd/wpa_cli
 %license %{_datadir}/licenses/mediashare-bluetooth/hostap-COPYING

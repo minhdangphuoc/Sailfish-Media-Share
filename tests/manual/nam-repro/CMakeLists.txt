@@ -1,6 +1,0 @@
-cmake_minimum_required(VERSION 3.10)
-project(namtest CXX)
-set(CMAKE_AUTOMOC ON)
-find_package(Qt5 REQUIRED COMPONENTS Core Network)
-add_executable(namtest main.cpp)
-target_link_libraries(namtest Qt5::Core Qt5::Network)

@@ -7,6 +7,7 @@ P2P="$2"
 DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -x "$BIN" ] || { echo "usage: $0 <mediashare-btd binary> [<p2p supplicant dir>]"; exit 2; }
 install -D -m 755 "$BIN" /usr/bin/mediashare-btd
+install -D -m 755 "$DIR/../p2p/udhcpc-script" /usr/libexec/mediashare-btd/udhcpc-script
 if [ -n "$P2P" ]; then
     install -D -m 755 "$P2P/wpa_supplicant" /usr/libexec/mediashare-btd/wpa_supplicant
     install -D -m 755 "$P2P/wpa_cli" /usr/libexec/mediashare-btd/wpa_cli
