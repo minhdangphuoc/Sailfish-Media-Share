@@ -11,6 +11,7 @@
 #include "wifigroupprovider.h"
 
 #include <QHash>
+#include <QElapsedTimer>
 #include <QSet>
 #include <QList>
 #include <QTimer>
@@ -116,6 +117,7 @@ private:
     qint64 m_bleCheckedMs = 0;
     bool m_bleInjected = false;
     QTimer m_wakeTimer;
+    QElapsedTimer m_lanRefreshTimer;
 
     QHash<QString, QuickShare::Endpoint> m_endpoints;   // peer id -> endpoint
     QList<QuickShare::Connection *> m_conns;

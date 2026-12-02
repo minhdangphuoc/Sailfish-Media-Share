@@ -81,7 +81,12 @@ void QuickShareTransport::connectScanner()
 {
     if (!m_bleScan)
         return;
-    connect(m_bleScan, &BleScanner::nearbyDeviceSeen, this, [this] { m_lan.refresh(); });
+    connect(m_bleScan, &BleScanner::nearbyDeviceSeen, this, [this] {
+        if (m_running && (!m_lanRefreshTimer.isValid() || m_lanRefreshTimer.elapsed() >= 5000)) {
+            m_lanRefreshTimer.start();
+            m_lan.refresh();
+        }
+    });
     connect(m_bleScan, &BleScanner::nearbyAdvertSeen, this, &QuickShareTransport::onBleAdvert);
 }
 
@@ -405,6 +410,7 @@ void QuickShareTransport::start()
 void QuickShareTransport::stop()
 {
     m_running = false;
+    m_lanRefreshTimer.invalidate();
     m_wakeTimer.stop();
     m_btExpire.stop();
     m_btSeen.clear();

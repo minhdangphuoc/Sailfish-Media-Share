@@ -60,7 +60,7 @@ install -D -m 755 build/src/mediashare-cli %{buildroot}%{_bindir}/mediashare-cli
 # file, systemd user unit, firewall drop-in).
 # mb2 (sfdk build) runs from a build directory below the source tree, rpmbuild from the source root.
 SRC=.
-[ -d src/daemon ] || SRC=..
+[ -f src/daemon/packaging/org.mediashare.MediaShare.service ] || SRC=..
 PKG=$SRC/src/daemon/packaging
 install -D -m 644 $PKG/org.mediashare.MediaShare.service \
     %{buildroot}%{_datadir}/dbus-1/services/org.mediashare.MediaShare.service

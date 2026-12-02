@@ -1155,6 +1155,18 @@
         <source>No devices found</source>
         <translation>No devices found</translation>
     </message>
+    <message id="media_share-ph-no_devices_during_transfer">
+        <source>No devices currently discoverable</source>
+        <translation>No devices currently discoverable</translation>
+    </message>
+    <message id="media_share-la-quickshare-discovery-note">
+        <source>AirDrop discovery may pause during Quick Share transfers. Other Quick Share devices may still be discoverable.</source>
+        <translation>AirDrop discovery may pause during Quick Share transfers. Other Quick Share devices may still be discoverable.</translation>
+    </message>
+    <message id="media_share-ph-transfer_peer_not_discoverable">
+        <source>A device in a transfer may no longer appear in this list.</source>
+        <translation>A device in a transfer may no longer appear in this list.</translation>
+    </message>
     <message id="media_share-ph-no_devices_airdrop_hint">
         <source>On an Apple device, set AirDrop receiving to “Everyone for 10 minutes”.</source>
         <translation>On an Apple device, set AirDrop receiving to “Everyone for 10 minutes”.</translation>

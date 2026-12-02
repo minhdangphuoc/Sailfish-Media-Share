@@ -33,6 +33,18 @@ Page {
                                                           activeTransfer.id !== undefined ? 1 : 0)
     readonly property int recentCount: Navigation.countOf(client.recentTransfers, transferSeen ? 1 : 0)
     readonly property bool transfersVisible: client.available && (activeCount > 0 || recentCount > 0)
+    readonly property bool quickShareInUse: {
+        var lists = [client.activeTransfers, client.pendingRequests]
+        for (var i = 0; i < lists.length; ++i) {
+            var transfers = lists[i] || []
+            for (var j = 0; j < transfers.length; ++j) {
+                if (transfers[j].protocol === "quickshare") {
+                    return true
+                }
+            }
+        }
+        return false
+    }
     readonly property string emptyState: {
         if (starting) {
             return "starting"
@@ -269,6 +281,17 @@ Page {
 
             ReceiveModeBox {
                 visible: !page.sendMode && client.available
+            }
+
+            Label {
+                x: Theme.horizontalPageMargin
+                width: parent.width - 2 * Theme.horizontalPageMargin
+                visible: client.available && page.quickShareInUse
+                wrapMode: Text.Wrap
+                color: Theme.secondaryColor
+                font.pixelSize: Theme.fontSizeExtraSmall
+                //% "AirDrop discovery may pause during Quick Share transfers. Other Quick Share devices may still be discoverable."
+                text: qsTrId("media_share-la-quickshare-discovery-note")
             }
 
             // One row per protocol that is switched on but cannot run or runs with limits,
@@ -524,6 +547,10 @@ Page {
             //% "Looking for devices…"
             return qsTrId("media_share-ph-looking")
         }
+        if (activeCount > 0) {
+            //% "No devices currently discoverable"
+            return qsTrId("media_share-ph-no_devices_during_transfer")
+        }
         //% "No devices found"
         return qsTrId("media_share-ph-no_devices")
     }
@@ -547,6 +574,10 @@ Page {
             hints.push(qsTrId("media_share-ph-not_running_hint"))
             break
         default:
+            if (activeCount > 0) {
+                //% "A device in a transfer may no longer appear in this list."
+                hints.push(qsTrId("media_share-ph-transfer_peer_not_discoverable"))
+            }
             if (receiveMode === "off") {
                 //% "Other devices cannot see this device while receiving is off. Sending still works."
                 hints.push(qsTrId("media_share-ph-receive_off_hint"))
