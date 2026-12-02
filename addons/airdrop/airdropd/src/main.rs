@@ -31,7 +31,7 @@ use owly_airdrop::driver::sender::{Event, OpenFile, Payload, Sender};
 use owly_airdrop::driver::tls::Identity;
 use owly_airdrop::proto::mdns::{self, BrowseEvent, RECEIVER_FLAGS, SUPPORTS_DVZIP, Service};
 use owly_airdrop::proto::messages::Offer;
-use owly_airdrop::proto::receiver::{Config as RecvConfig, RxQuirks};
+use owly_airdrop::proto::receiver::Config as RecvConfig;
 use owly_airdrop::proto::sender::{self, Outcome};
 use owly_awdl::MacAddr;
 use owlyd::api::{self, LinkInfo, RadioProxy};
@@ -1004,7 +1004,6 @@ impl Session {
         let addr = SocketAddrV6::new(ip, RECEIVE_PORT, 0, link.index);
         let mut cfg = RecvConfig::new(self.name.clone());
         cfg.model_name = "Sailfish".into();
-        cfg.rx_quirks = rx_quirks().clone();
         let (receiver, mut events) = Receiver::bind(
             addr,
             &self.identity,
@@ -1457,28 +1456,6 @@ impl Session {
         self.receiving = false;
         self.set_state("idle", "", reason).await;
     }
-}
-
-/// The receiver experiments named in `AIRDROPD_RX_QUIRKS` (comma separated, see
-/// docs/airdrop-ios-receive-diagnosis.md), read once. Unset or empty: none, the
-/// receiver behaves as it always has.
-fn rx_quirks() -> &'static RxQuirks {
-    static QUIRKS: std::sync::OnceLock<RxQuirks> = std::sync::OnceLock::new();
-    QUIRKS.get_or_init(|| {
-        let list = std::env::var("AIRDROPD_RX_QUIRKS").unwrap_or_default();
-        parse_rx_quirks(&list)
-    })
-}
-
-fn parse_rx_quirks(list: &str) -> RxQuirks {
-    let (quirks, unknown) = RxQuirks::parse(list);
-    for entry in &unknown {
-        tracing::warn!("AIRDROPD_RX_QUIRKS: ignoring {entry:?}, not a known quirk or a bad value");
-    }
-    if quirks != RxQuirks::default() {
-        tracing::info!("AIRDROPD_RX_QUIRKS: receiver experiments on: {quirks:?}");
-    }
-    quirks
 }
 
 /// A diagnostic switch from the environment: set and not `0` or empty.
@@ -2618,22 +2595,6 @@ mod tests {
         assert!(probe_associated(&json!({"hardware": true, "channel": null, "associated": true})));
         assert!(probe_associated(&json!({"hardware": true, "channel": 44})));
         assert!(!probe_associated(&json!({"hardware": false, "channel": 44})));
-    }
-
-    #[test]
-    fn rx_quirks_default_to_none_and_ignore_what_they_do_not_know() {
-        assert_eq!(parse_rx_quirks(""), RxQuirks::default());
-        assert_eq!(parse_rx_quirks("no_such_quirk,min_transfer_ms=soon"), RxQuirks::default());
-        let quirks = parse_rx_quirks("min_transfer_ms=1500, dedupe_resend=true,close_after_drain");
-        assert_eq!(
-            quirks,
-            RxQuirks {
-                min_transfer: Some(Duration::from_millis(1500)),
-                dedupe_resend: true,
-                close_after_drain: true,
-                ..RxQuirks::default()
-            }
-        );
     }
 
     #[test]

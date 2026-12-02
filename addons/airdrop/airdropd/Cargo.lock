@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "owly-airdrop"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "owly-awdl"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "tokio",
  "tracing",
@@ -638,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "owly-radio"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "crc32fast",
  "nix",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "owlyd"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "futures-util",
  "nix",
