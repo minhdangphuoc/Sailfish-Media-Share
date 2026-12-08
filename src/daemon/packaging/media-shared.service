@@ -1,0 +1,12 @@
+[Unit]
+Description=Media Share daemon
+# Started on demand through D-Bus activation (org.mediashare.MediaShare.service).
+After=dbus.socket
+
+[Service]
+Type=dbus
+BusName=org.mediashare.MediaShare
+ExecStart=/usr/bin/media-shared
+# The daemon exits by itself after 60 s idle (exit code 0), so only restart on failure.
+Restart=on-failure
+RestartSec=5

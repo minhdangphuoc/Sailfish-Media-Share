@@ -1,0 +1,15 @@
+#!/bin/sh
+export PATH=/usr/sbin:/sbin:/usr/bin:/bin
+case "$interface" in
+    p2p[0-9]*) ;;
+    *) exit 1 ;;
+esac
+case "$1" in
+    deconfig)
+        ifconfig "$interface" 0.0.0.0 up
+        ;;
+    bound|renew)
+        ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}" up
+        ;;
+esac
+exit 0

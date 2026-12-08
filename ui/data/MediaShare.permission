@@ -1,0 +1,9 @@
+# x-sailjail-translation-catalog = media-share
+# x-sailjail-translation-key-description = media_share-permission-description
+# x-sailjail-description = Send and receive files with nearby devices
+# x-sailjail-translation-key-long-description = media_share-permission-long-description
+# x-sailjail-long-description = Talk to the Media Share background service and receive the files handed over by the share menu
+dbus-user.talk org.mediashare.MediaShare
+dbus-user.own org.mediashare.ui
+# Opens a received file in the application for its type
+dbus-user.talk org.sailfishos.fileservice

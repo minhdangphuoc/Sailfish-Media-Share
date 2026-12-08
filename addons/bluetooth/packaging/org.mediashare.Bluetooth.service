@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.mediashare.Bluetooth
+Exec=/usr/bin/mediashare-btd
+User=root
+SystemdService=mediashare-btd.service

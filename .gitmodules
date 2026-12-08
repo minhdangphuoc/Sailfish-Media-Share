@@ -1,0 +1,4 @@
+[submodule "addons/airdrop/owly"]
+	path = addons/airdrop/owly
+	url = https://github.com/minhdangphuoc/owly.git
+	branch = main

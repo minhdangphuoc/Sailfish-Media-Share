@@ -1,0 +1,24 @@
+[Unit]
+Description=Media Share AirDrop radio
+Requires=dbus.service
+After=dbus.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=dbus
+BusName=io.github.t4t5.Owly
+ExecStart=/usr/bin/owlyd
+RuntimeDirectory=owly
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+Environment=RUST_LOG=info
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

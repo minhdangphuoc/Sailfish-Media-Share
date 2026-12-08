@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD polkit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Media Share</vendor>
+
+  <action id="org.mediashare.airdrop.use">
+    <description>Use AirDrop (bring the Wi-Fi radio into AWDL mode)</description>
+    <message>Authentication is required to use AirDrop</message>
+    <defaults>
+      <!-- The local, active user may; others (e.g. over SSH) are asked for an
+           administrator password. Mirrors io.github.t4t5.Owly.acquire. -->
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>yes</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
